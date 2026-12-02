@@ -813,6 +813,29 @@ impl Layout {
             return Err(Error::Invalid);
         }
         let n = self.desc.element_bytes as usize;
+        // The pitches of [`Layout::detile`]: rows and depth slices of the
+        // mip must not overlap, whatever part of them the rectangle covers.
+        let bytes = m.width as usize * n;
+        if row_pitch < bytes {
+            return Err(Error::TooSmall);
+        }
+        let slice_bytes = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if depth > 1 && depth_pitch < slice_bytes {
+            return Err(Error::TooSmall);
+        }
+        // The end of the rectangle's last linear row, checked before any copy
+        // so a rejected call leaves `linear` as it was.
+        let plane = if tex3d { (z[1] as usize - 1).checked_mul(depth_pitch) } else { Some(0) };
+        let end = plane
+            .and_then(|p| (y[1] as usize - 1).checked_mul(row_pitch).and_then(|o| o.checked_add(p)))
+            .and_then(|o| o.checked_add(x[1] as usize * n))
+            .ok_or(Error::TooSmall)?;
+        if linear.len() < end {
+            return Err(Error::TooSmall);
+        }
         let lin = self.desc.swizzle == Swizzle::LINEAR;
         // The runs of one row of the rectangle: (tiled column, linear column, bytes).
         let mut runs: Vec<(usize, usize, usize)> = Vec::new();
@@ -830,17 +853,22 @@ impl Layout {
         for zz in z[0]..z[1] {
             let (s, inner) = if tex3d { self.split(zz) } else { (rect.slice, 0) };
             let base = u64::from(s) * self.slice_size + m.offset;
-            let plane = if tex3d { zz as usize * depth_pitch } else { 0 };
+            let plane = if tex3d { (zz as usize).checked_mul(depth_pitch).ok_or(Error::TooSmall)? } else { 0 };
             for yy in y[0]..y[1] {
                 let tiled_row = if lin {
                     (base + u64::from(yy) * u64::from(m.pitch) * n as u64) as usize
                 } else {
                     (base + self.row(m, yy, inner)) as usize
                 };
-                let linear_row = plane + yy as usize * row_pitch;
+                let linear_row = (yy as usize)
+                    .checked_mul(row_pitch)
+                    .and_then(|offset| offset.checked_add(plane))
+                    .ok_or(Error::TooSmall)?;
                 for &(t, l, len) in &runs {
-                    let from = tiled.get(tiled_row + t..tiled_row + t + len).ok_or(Error::TooSmall)?;
-                    linear.get_mut(linear_row + l..linear_row + l + len).ok_or(Error::TooSmall)?.copy_from_slice(from);
+                    let from = tiled_row.checked_add(t).ok_or(Error::TooSmall)?;
+                    let to = linear_row.checked_add(l).ok_or(Error::TooSmall)?;
+                    let from = tiled.get(from..from.checked_add(len).ok_or(Error::TooSmall)?).ok_or(Error::TooSmall)?;
+                    linear.get_mut(to..to.checked_add(len).ok_or(Error::TooSmall)?).ok_or(Error::TooSmall)?.copy_from_slice(from);
                 }
             }
         }
@@ -1795,6 +1823,49 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn detile_rect_rejects_render_xor_layout() {
+        let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
+            depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X };
+        let mut layout = Layout::new(&desc).unwrap();
+        layout.configure_render_xor(RenderPipeConfig::Pipes8Packers4);
+        assert!(layout.addressable());
+        assert_eq!(layout.touched(&[(0, layout.size)]), None);
+        let tiled = vec![0x42; layout.size as usize];
+        let mut linear = vec![0xcc; 256 * 1024];
+        let rect = Rect { mip: 0, slice: 0, x: [0, 256], y: [0, 256], z: [0, 1] };
+        assert_eq!(layout.detile_rect(&tiled, &rect, &mut linear, 1024, 0), Err(Error::Unsupported));
+        assert!(linear.iter().all(|&b| b == 0xcc));
+    }
+
+    #[test]
+    fn detile_rect_rejects_small_row_pitch_and_overlapping_depth_slices() {
+        // 4x2x2 elements of 4 bytes: rows of 16 bytes, slices of 36 at a row pitch of 20.
+        let rect = Rect { mip: 0, slice: 0, x: [0, 4], y: [0, 2], z: [0, 2] };
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            let l = volume_pitch_layout(swizzle);
+            let tiled = vec![0x42; l.size as usize];
+            let mut linear = [0xcc; 128];
+            for (row_pitch, depth_pitch) in [(15, 64), (20, 0), (20, 35), (usize::MAX, 64), (20, usize::MAX)] {
+                assert_eq!(
+                    l.detile_rect(&tiled, &rect, &mut linear, row_pitch, depth_pitch),
+                    Err(Error::TooSmall),
+                    "{swizzle:?}, pitches {row_pitch}/{depth_pitch}"
+                );
+                assert_eq!(linear, [0xcc; 128]);
+            }
+            l.detile_rect(&tiled, &rect, &mut linear, 20, 36).unwrap();
+            for z in 0..2 {
+                for y in 0..2 {
+                    let start = z * 36 + y * 20;
+                    assert!(linear[start..start + 16].iter().all(|&b| b == 0x42), "{swizzle:?}");
+                }
+            }
+            assert!(linear[72..].iter().all(|&b| b == 0xcc));
         }
     }
 
