@@ -149,7 +149,10 @@ pub fn texture_slots_holding(at: usize, len: usize) -> usize {
     descriptor::host::slots_holding(at as u64, at.saturating_add(len) as u64)
 }
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{
+    SectionWindow, title_memory_freeing, title_memory_section, title_memory_section_gone,
+    title_memory_section_window, title_memory_view,
+};
 #[cfg(windows)]
 pub use shadow::{
     card_may_have_written, gpu_readonly_noted, title_memory_gpu_readonly, title_memory_gpu_writable,
