@@ -167,16 +167,22 @@ fn parse(line: &str) -> Option<Words> {
 /// The list's file, open for this process alone (others wait in their own
 /// call of this), or `None` without a folder or after ten seconds.
 fn open_alone() -> Option<std::fs::File> {
+    open_alone_in(DIR.get()?)
+}
+
+/// Another process has the file open.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// [`open_alone`] in `dir`: only a sharing violation is waited out; any
+/// other error gives `None` at once.
+fn open_alone_in(dir: &std::path::Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = DIR.get()?;
     let _ = std::fs::create_dir_all(dir);
     let began = Instant::now();
     loop {
         match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(FILE)) {
             Ok(file) => return Some(file),
-            Err(e) if began.elapsed() < Duration::from_secs(10) => {
-                // (32: another process has it open.)
-                let _ = e;
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && began.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
@@ -283,5 +289,29 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn open_alone_fails_fast_on_non_sharing_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the file goes: opening it is denied (5), which
+        // waiting does not change.
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        let began = Instant::now();
+        assert!(open_alone_in(dir.path()).is_none());
+        assert!(began.elapsed() < Duration::from_secs(2), "took {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn open_alone_retries_until_sharing_violation_clears() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.path().join(FILE)).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+        });
+        assert!(open_alone_in(dir.path()).is_some());
+        releaser.join().unwrap();
     }
 }

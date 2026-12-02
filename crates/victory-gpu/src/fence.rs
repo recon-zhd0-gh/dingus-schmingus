@@ -2,6 +2,7 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,17 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// Live fences by the address of their value (their GPU address), so a
+/// list's bottom-of-pipe write there ([`written`]) reaches their waiters.
+static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.remove(&((&raw const self.value) as usize));
+    }
+}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -58,7 +70,47 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
     });
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((&raw const fence.value) as usize, (&raw const *fence) as usize);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+}
+
+/// `bytes` were stored at `at` behind the fences' backs (a list's
+/// bottom-of-pipe write): if they touch a fence's value, the events that
+/// waited for what it holds now are set and threads waiting on its address
+/// are woken.
+pub(crate) fn written(at: usize, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &this)) = live.range(..at.saturating_add(bytes)).next_back() else {
+        return;
+    };
+    if start.saturating_add(size_of::<u64>()) <= at {
+        return;
+    }
+    // SAFETY: live fences only; one is removed (under `LIVE`) before it is freed.
+    let fence = unsafe { &*(this as *const Fence) };
+    #[cfg(windows)]
+    let addr: *const c_void = (&raw const fence.value).cast();
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let value = fence.value.load(Ordering::Acquire);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
+    drop(waiters);
+    drop(live);
+    #[cfg(windows)]
+    // SAFETY: the address is only a key to wake by; it is not read.
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll(addr);
+    }
 }
 
 fn set_event(event: usize) {
@@ -239,6 +291,82 @@ mod tests {
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// Waits on the fence's address (8 bytes) while another thread writes
+    /// `bytes` of `value` at `offset` from it, as a list's bottom-of-pipe
+    /// write does.
+    #[cfg(windows)]
+    fn woken_by_a_write(offset: usize, value: u64, bytes: usize) {
+        use windows_sys::Win32::System::Threading::WaitOnAddress;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = gpu_address(f) as usize;
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            crate::queue::Written::Value(value).write((at + offset) as *mut u8, bytes);
+        });
+        let began = std::time::Instant::now();
+        let unchanged = 0u64;
+        let mut woken = true;
+        // Spurious wakes return early with the value unchanged: wait again.
+        while completed(f) == 0 && began.elapsed() < std::time::Duration::from_secs(5) {
+            // SAFETY: the fence's value, alive until released below.
+            woken = unsafe { WaitOnAddress(at as *const c_void, (&raw const unchanged).cast(), size_of::<u64>(), 5000) } != 0;
+        }
+        writer.join().unwrap();
+        assert!(woken, "the wait timed out");
+        assert!(began.elapsed() < std::time::Duration::from_secs(2), "took {:?}", began.elapsed());
+        assert_eq!(completed(f), value << (8 * offset));
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_wakes_wait_on_address() {
+        woken_by_a_write(0, 42, 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_high_half_write_at_the_fence_address_wakes_wait_on_address() {
+        // Only `written`'s wake is on the fence's own address.
+        woken_by_a_write(4, 1, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_at_the_fence_address_sets_waiting_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        // SAFETY: plain manual-reset events.
+        let five = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // SAFETY: as above.
+        let nine = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!five.is_null() && !nine.is_null());
+        assert_eq!(set_event_on_completion(f, 5, five), S_OK);
+        assert_eq!(set_event_on_completion(f, 9, nine), S_OK);
+        let at = gpu_address(f) as *mut u8;
+        crate::queue::Written::Value(6).write(at, 8);
+        // SAFETY: valid events.
+        assert_eq!(unsafe { WaitForSingleObject(five, 0) }, WAIT_OBJECT_0);
+        // SAFETY: as above.
+        assert_ne!(unsafe { WaitForSingleObject(nine, 0) }, WAIT_OBJECT_0);
+        crate::queue::Written::Value(9).write(at, 4);
+        assert_eq!(completed(f), 9);
+        // SAFETY: as above.
+        assert_eq!(unsafe { WaitForSingleObject(nine, 0) }, WAIT_OBJECT_0);
+        assert!(fence(f).waiters.lock().unwrap().is_empty());
+        // SAFETY: ours.
+        unsafe {
+            CloseHandle(five);
+            CloseHandle(nine);
+        }
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 
