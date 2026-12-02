@@ -48,14 +48,29 @@ struct Thread {
     samples: u64,
 }
 
-fn cpu(thread: HANDLE) -> u64 {
+impl Drop for Thread {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: opened by `choose` for this `Thread` alone.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+/// Its processor time, 100 ns; `None` if it cannot be asked.
+fn cpu(thread: HANDLE) -> Option<u64> {
+    if thread.is_null() {
+        return None;
+    }
     // SAFETY: zeroed is a valid FILETIME, and the calls write them.
     let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
     let [a, b, c, d] = &mut t;
     // SAFETY: an open thread; the pointers are to the structures above.
-    unsafe { GetThreadTimes(thread, a, b, c, d) };
+    if unsafe { GetThreadTimes(thread, a, b, c, d) } == 0 {
+        return None;
+    }
     let of = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-    of(&t[2]) + of(&t[3])
+    Some(of(&t[2]).saturating_add(of(&t[3])))
 }
 
 /// Reads `VICTORY_PROFILE` and, if set, starts the thread that samples.
@@ -118,7 +133,7 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
             // profile's life, so the id stays its own.
             let handle =
                 unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
-            let first = if handle.is_null() { 0 } else { cpu(handle) };
+            let first = cpu(handle).unwrap_or(0);
             Thread {
                 handle,
                 start: if handle.is_null() { String::new() } else { locate(start_of(handle)) },
@@ -132,8 +147,10 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
-        t.now = cpu(t.handle);
-        ran.push((t.now - t.last, id));
+        if let Some(now) = cpu(t.handle) {
+            t.now = now.max(t.now);
+        }
+        ran.push((t.now.saturating_sub(t.last), id));
         t.last = t.now;
     }
     ran.sort_unstable_by(|a, b| b.cmp(a));
@@ -154,11 +171,7 @@ fn write(
     }
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
-        writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
-        if !t.handle.is_null() {
-            // SAFETY: opened by `choose`.
-            unsafe { CloseHandle(t.handle) };
-        }
+        writeln!(out, "thread {id} {} {} {} {}", t.start, t.now.saturating_sub(t.first) / 10_000, t.samples, t.name)?;
     }
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
@@ -191,5 +204,36 @@ mod tests {
         assert_eq!(asked("a,160,5,x"), None);
         assert_eq!(asked("-1,160,5,x"), None);
         assert_eq!(asked("1,160,0,x"), None);
+    }
+
+    #[test]
+    fn invalid_handle_reports_no_cpu_and_null_thread_drops_cleanly() {
+        assert_eq!(cpu(std::ptr::null_mut()), None);
+        let thread = Thread {
+            handle: std::ptr::null_mut(),
+            start: String::new(),
+            name: String::new(),
+            first: 10,
+            last: 10,
+            now: 5,
+            samples: 0,
+        };
+        assert_eq!(thread.now.saturating_sub(thread.first), 0);
+        drop(thread);
+    }
+
+    #[test]
+    fn an_open_thread_reports_its_cpu_and_is_closed_on_drop() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        // SAFETY: opens this very thread, closed by the `Thread`'s drop.
+        let handle = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) };
+        assert!(!handle.is_null());
+        assert!(cpu(handle).is_some());
+        let mut threads = HashMap::new();
+        threads.insert(1, Thread { handle, start: String::new(), name: String::new(), first: 10, last: 10, now: 5, samples: 0 });
+        // A file that cannot be made: the error comes back, the handle is
+        // still closed when the map goes.
+        assert!(write("<>|?*", &threads, &HashMap::new(), &HashMap::new(), 0).is_err());
+        drop(threads);
     }
 }
