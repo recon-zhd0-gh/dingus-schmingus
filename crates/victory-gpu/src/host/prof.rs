@@ -528,13 +528,14 @@ fn memory_line() {
     };
     let ours = textures[1] + tiles + copies + twins + windows + mapped + room + profile;
     tracing::info!(
-        "card memory by holder (VICTORY_PROFILE): the card's {} MB in use of a budget of {} MB; ours {} MB: host textures {} \
+        "card memory by holder (VICTORY_PROFILE): the card's {} MB in use of a budget of {} MB (reserved {} MB); ours {} MB: host textures {} \
          ({} MB; the title fills {} MB, targets and twins {} MB), tile heaps {} MB, copies of title memory {} MB (their hashes \
          {} MB), windows {} MB, windows the CPU maps {} MB, free in texture blocks {} MB (blocks {} MB), the profile {} MB; \
          not counted by us (driver, DLSS and frame generation, pipelines, swap chain, our small buffers) {} MB; the PC's memory \
          shared with the card {} MB in use (staging blocks {} MB)",
         mb(own[1]),
         mb(own[0]),
+        mb(own[3]),
         mb(ours),
         textures[0],
         mb(textures[1]),

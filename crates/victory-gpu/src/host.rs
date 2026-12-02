@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -57,6 +57,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The system's word that the budget of that adapter's memory changed
+    /// ([`Host::budget_changed`]); `None` on a software adapter or when the
+    /// system would not register it.
+    budget_notify: Option<BudgetNotification>,
     /// Whether that adapter is a software one (WARP or the basic render
     /// driver), which may advertise a feature it does not enforce.
     pub(crate) software: bool,
@@ -499,13 +503,23 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
+/// host copies of textures the title fills), and at once when the system
+/// changed the budget of the card's memory ([`Host::budget_changed`]).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     // The tiled windows probe, once, if asked for (`VICTORY_TILED_PROBE`).
     crate::tilepool::probe_once();
+    // The only reader of the budget's event (it resets when read), and before
+    // `VICTORY_SWEEP=0` returns, so the reservation still follows the budget.
+    let budget_changed = host_made().is_some_and(|h| {
+        let changed = h.budget_changed();
+        if changed {
+            h.update_vram_reservation();
+        }
+        changed
+    });
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -513,7 +527,9 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if budget_changed {
+        LAST.store(now, Ordering::Relaxed);
+    } else if now < last + 1000
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -1362,6 +1378,94 @@ pub(crate) fn dlss_memory_fine() {
     }
 }
 
+/// Whether the card's own memory is reserved for this process
+/// ([`Host::update_vram_reservation`]): yes unless `VICTORY_VRAM_RESERVE=0`.
+fn vram_reserve_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+fn vram_reserve_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| vram_reserve_enabled_from(std::env::var_os("VICTORY_VRAM_RESERVE").as_deref()))
+}
+
+/// A reservation this close to what is wanted is left as it is: the
+/// budget's small moves do not each cost a call to the system.
+const VRAM_RESERVE_HYSTERESIS: u64 = 64 << 20;
+
+/// The reservation of the card's own memory to ask for, in bytes, when the
+/// system says `available` could be reserved and `current` is, and no more
+/// than `cap` (`VICTORY_VRAM_BUDGET_MB`); `None`: leave it as it is. Never
+/// more than `available`; nothing to reserve (a software adapter's 0) asks
+/// nothing; a smaller one is asked for at once (frame generation's own
+/// textures lower the budget at its first present), a larger one only from
+/// [`VRAM_RESERVE_HYSTERESIS`] up.
+pub(crate) fn reservation_target(available: u64, current: u64, cap: Option<u64>) -> Option<u64> {
+    let target = cap.map_or(available, |c| available.min(c));
+    if target == 0 {
+        return None;
+    }
+    if current == 0 || current > target || target.abs_diff(current) >= VRAM_RESERVE_HYSTERESIS {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// The system's event for a change of the budget of an adapter's memory,
+/// registered while this lives.
+struct BudgetNotification {
+    adapter: IDXGIAdapter3,
+    cookie: u32,
+    event: HANDLE,
+}
+
+// SAFETY: `IDXGIAdapter3` is a free-threaded DXGI COM interface, `cookie` is
+// immutable, and `WaitForSingleObject` on a Win32 event handle is thread-safe.
+unsafe impl Send for BudgetNotification {}
+// SAFETY: as above.
+unsafe impl Sync for BudgetNotification {}
+
+impl BudgetNotification {
+    fn register(adapter: &IDXGIAdapter3) -> windows::core::Result<Self> {
+        // SAFETY: creates an unnamed auto-reset event (not manual reset, not
+        // signalled) and registers it with DXGI; if that fails, the handle is
+        // closed at once.
+        unsafe {
+            let event = CreateEventW(None, false, false, None)?;
+            match adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) {
+                Ok(cookie) => Ok(Self {
+                    adapter: adapter.clone(),
+                    cookie,
+                    event,
+                }),
+                Err(err) => {
+                    let _ = CloseHandle(event);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Whether the budget changed since the last call (the event resets).
+    fn changed(&self) -> bool {
+        // SAFETY: `self.event` is valid until `Drop`; a timeout of 0 does not
+        // block, and a signalled auto-reset event is reset by the wait.
+        unsafe { WaitForSingleObject(self.event, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for BudgetNotification {
+    fn drop(&mut self) {
+        // SAFETY: the cookie is unregistered before `self.event` is closed,
+        // so the system never signals a closed or reused handle.
+        unsafe {
+            self.adapter.UnregisterVideoMemoryBudgetChangeNotification(self.cookie);
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -1563,9 +1667,16 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let budget_notify = adapter.as_ref().filter(|_| !software).and_then(|a| match BudgetNotification::register(a) {
+            Ok(notify) => Some(notify),
+            Err(e) => {
+                tracing::warn!(error = %e, "the system will not say when the budget of the card's memory changes; it is looked at once a second");
+                None
+            }
+        });
         tracing::info!(software, "host D3D12 device ready");
         crate::upload::reserve_early();
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1580,11 +1691,15 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            budget_notify,
             software,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
-        })
+        };
+        // Before textures and the swap chain take the card's memory.
+        host.update_vram_reservation();
+        Ok(host)
     }
 }
 
@@ -1642,6 +1757,103 @@ mod tests {
             steps += 1;
         }
         assert_eq!((shed, steps), (super::DLSS_SHED_MOST, 4));
+    }
+
+    /// The reservation asked for: never above what could be reserved or the
+    /// cap, nothing when there is nothing, smaller at once, larger only by
+    /// the deadband or more.
+    #[test]
+    fn the_reservation_follows_what_could_be_reserved_with_a_deadband() {
+        use super::reservation_target as target;
+        const GB8: u64 = 8 << 30;
+        let mb = |n: u64| n << 20;
+        // Nothing to reserve (a software adapter), or a cap of nothing.
+        assert_eq!(target(0, 0, None), None);
+        assert_eq!(target(0, mb(256), None), None);
+        assert_eq!(target(GB8, 0, Some(0)), None);
+        // From none: always, even below the deadband.
+        assert_eq!(target(GB8, 0, None), Some(GB8));
+        assert_eq!(target(mb(32), 0, None), Some(mb(32)));
+        // Unchanged or grown by less than the deadband: left as it is.
+        assert_eq!(target(GB8, GB8, None), None);
+        assert_eq!(target(GB8 + mb(63), GB8, None), None);
+        assert_eq!(target(GB8 + mb(64) - 1, GB8, None), None);
+        // Smaller: at once, however little.
+        assert_eq!(target(GB8 - mb(1), GB8, None), Some(GB8 - mb(1)));
+        assert_eq!(target(GB8 - 1, GB8, None), Some(GB8 - 1));
+        // Grown by the deadband or more.
+        assert_eq!(target(GB8 + mb(64), GB8, None), Some(GB8 + mb(64)));
+        assert_eq!(target(GB8 + mb(256), GB8, None), Some(GB8 + mb(256)));
+        // The cap, never above what could be reserved.
+        assert_eq!(target(12 << 30, 0, Some(GB8)), Some(GB8));
+        assert_eq!(target(6 << 30, 0, Some(GB8)), Some(6 << 30));
+        assert_eq!(target(12 << 30, 9 << 30, Some(GB8)), Some(GB8));
+        assert_eq!(target(12 << 30, GB8 - mb(32), Some(GB8)), None);
+    }
+
+    /// `VICTORY_VRAM_RESERVE`: on unless it is `0`.
+    #[test]
+    fn the_reservation_is_on_unless_vram_reserve_is_zero() {
+        use super::vram_reserve_enabled_from as on;
+        use std::ffi::OsStr;
+        assert!(on(None));
+        assert!(!on(Some(OsStr::new("0"))));
+        assert!(on(Some(OsStr::new("1"))));
+        assert!(on(Some(OsStr::new("true"))));
+        assert!(on(Some(OsStr::new(""))));
+    }
+
+    /// The budget's event registers on a hardware adapter, is read without
+    /// blocking, and is unregistered and closed when dropped (no adapter: no
+    /// test).
+    #[test]
+    fn the_budget_notification_registers_and_lets_go_cleanly() {
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+        // SAFETY: plain DXGI enumeration and queries.
+        let adapter = unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return;
+            };
+            (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find_map(|a| {
+                let desc = a.GetDesc1().ok()?;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    return None;
+                }
+                a.cast::<IDXGIAdapter3>().ok()
+            })
+        };
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok(notify) = super::BudgetNotification::register(&adapter) else {
+            return;
+        };
+        let _ = notify.changed();
+        let _ = notify.changed();
+        drop(notify);
+    }
+
+    /// On a hardware host, some of the card's own memory is reserved, and no
+    /// more than could be.
+    #[test]
+    fn a_hardware_host_reserves_within_what_could_be_reserved() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        if host.software || !super::vram_reserve_enabled() {
+            return;
+        }
+        // (Once more, in case the budget moved since the host was made.)
+        host.update_vram_reservation();
+        let Some([own, _]) = host.video_memory_groups() else {
+            return;
+        };
+        if own[2] == 0 {
+            return;
+        }
+        assert!(own[3] > 0, "nothing reserved of {} MB that could be", own[2] >> 20);
+        assert!(own[3] <= own[2], "{} MB reserved of {} MB that could be", own[3] >> 20, own[2] >> 20);
     }
 
     /// The retirement watermark reads `QUEUED` before `STARTED`: a submit
@@ -13516,8 +13728,9 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in runs 179 to 185, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it. We make the swap chain
+        // once, at the start; the reservation follows the budget, see
+        // [`Self::update_vram_reservation`].)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -13571,7 +13784,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (of the card's own, [`Self::update_vram_reservation`]).
     /// The card's own memory and the shared, as budget, usage, available for reservation and
     /// reserved, in bytes (the profile's line reads them in this shape).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
@@ -13595,6 +13808,68 @@ impl Host {
         Some([own, shared])
     }
 
+    /// Whether the system changed the budget of the card's memory since the
+    /// last call (only `sweep` asks: the event resets when read).
+    pub(crate) fn budget_changed(&self) -> bool {
+        self.budget_notify.as_ref().is_some_and(BudgetNotification::changed)
+    }
+
+    /// Reserves of the card's own memory what the system says could be
+    /// ([`reservation_target`]), so that other programs' use of the card does
+    /// not move ours into the PC's memory (`VICTORY_VRAM_RESERVE=0`: none, as
+    /// before). At the start and whenever the budget changes; a failure is
+    /// said once and changes nothing else.
+    pub(crate) fn update_vram_reservation(&self) {
+        if !vram_reserve_enabled() || self.software {
+            return;
+        }
+        let Some(adapter) = self.adapter.as_ref() else {
+            return;
+        };
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }.is_err() {
+            return;
+        }
+        let Some(target) = reservation_target(own.AvailableForReservation, own.CurrentReservation, vram_budget_cap()) else {
+            return;
+        };
+        // SAFETY: a plain request, never above what the system just said
+        // could be reserved (it may have moved since: then it fails, below).
+        match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target) } {
+            Ok(()) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        reserved_mb = target >> 20,
+                        available_mb = own.AvailableForReservation >> 20,
+                        budget_mb = own.Budget >> 20,
+                        "the card's own memory is reserved for this process (VICTORY_VRAM_RESERVE=0: not)"
+                    );
+                } else {
+                    tracing::debug!(
+                        reserved_mb = target >> 20,
+                        was_mb = own.CurrentReservation >> 20,
+                        available_mb = own.AvailableForReservation >> 20,
+                        budget_mb = own.Budget >> 20,
+                        "the reservation of the card's own memory follows the budget"
+                    );
+                }
+            }
+            Err(e) => {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        error = %e,
+                        target_mb = target >> 20,
+                        available_mb = own.AvailableForReservation >> 20,
+                        "the system would not reserve the card's memory; going on without (said once)"
+                    );
+                }
+            }
+        }
+    }
+
     /// Logs [`Self::video_memory_info`], with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         if let Some([own, shared]) = self.video_memory_info() {
@@ -13604,7 +13879,7 @@ impl Host {
 
     fn log_video_memory_groups(when: &str, own: &DXGI_QUERY_VIDEO_MEMORY_INFO, shared: &DXGI_QUERY_VIDEO_MEMORY_INFO) {
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, available to reserve {} MB, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, available to reserve {} MB, {} MB reserved",
             when,
             own.Budget >> 20,
             own.CurrentUsage >> 20,
