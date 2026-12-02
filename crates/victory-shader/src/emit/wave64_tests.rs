@@ -1113,6 +1113,134 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
     eprintln!("ran on the hardware device: both console waves' loops, as the console runs them");
 }
 
+/// The lowering of `native` at a host of 32-lane waves with console waves meeting on their own
+/// ([`lower::with_pair_meetings`]), its wave-wide branches `wide`.
+fn pair_lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> lower::Lowered {
+    let st = structure::structure_wide(p, wide).expect("structure");
+    let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = lower::with_pair_meetings(|| {
+        lower::lower(&lower::Parts {
+            native,
+            p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    lowered.expect("lower")
+}
+
+/// The IR block holding the program's first `name`.
+fn block_of(p: &ir::Program, name: &str) -> usize {
+    (0..p.blocks.len()).find(|&b| p.blocks[b].insts.iter().any(|i| i.name() == name)).expect(name)
+}
+
+/// [`console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own`]'s program: the
+/// loop's meetings spin on the console wave's counter (the other console wave may have left),
+/// the lane read after it, which every thread of the group reaches, meets at group barriers:
+/// one before the read of the buffer and one after (the barrier does not count the meeting).
+#[test]
+fn console_waves_meet_at_group_barriers_where_the_whole_group_runs() {
+    let native = lds_loop(128, &[]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let back = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
+        .expect("the back edge");
+    let l = pair_lowered(&native, &p, &HashSet::from([back]));
+    assert_eq!(l.wave_size, Some(32));
+    assert!(l.pair_spin_meets >= 1, "the loop's LDS accesses meet on the counter");
+    for b in [block_of(&p, "ds_write_b32"), block_of(&p, "ds_read_b32"), back] {
+        assert!(!l.group_sync_blocks.contains(&b), "no group barrier in the loop's block {b}");
+    }
+    let read = block_of(&p, "v_readlane_b32");
+    assert_eq!(l.group_sync_blocks.iter().filter(|&&b| b == read).count(), 2, "{:?}", l.group_sync_blocks);
+    assert!(l.group_barriers >= 3, "the entry's and the lane read's two: {}", l.group_barriers);
+}
+
+/// With no branch at all every meeting is a group barrier, none a spin; two lane reads in a
+/// row meet twice each, so the second does not write the buffer the first reads.
+#[test]
+fn console_waves_of_a_uniform_program_meet_at_group_barriers_only() {
+    let mut native = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3A06_00BF, // v_xor_b32 v3, 63, v0
+            0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD8D8_0000,
+            0x0400_0003, // ds_read_b32 v4, v3
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+            0xD760_0007,
+            0x0001_7F02, // v_readlane_b32 s7, v2, 63
+            0xD760_0006,
+            0x0001_0102, // v_readlane_b32 s6, v2, 0
+            0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+            0x4A04_0406, // v_add_nc_u32 v2, s6, v2
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        true,
+        128,
+    );
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let l = pair_lowered(&native, &p, &HashSet::new());
+    assert_eq!(l.wave_size, Some(32));
+    assert_eq!(l.pair_spin_meets, 0, "no spin where the whole group runs");
+    assert!(l.group_sync_blocks.len() >= 4, "two lane reads, two barriers each: {:?}", l.group_sync_blocks);
+    assert!(l.group_barriers >= 3, "{}", l.group_barriers);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = l.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+/// A loop closed by a plain jump (a lane still in it at the loop limit leaves the program there):
+/// not every thread is sure to reach what follows, so the meetings there still spin.
+#[test]
+fn console_waves_keep_their_own_meetings_after_a_loop_that_can_cut_threads_short() {
+    let mut native = native_of(
+        &[
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x8006_8106, // loop: s_add_u32 s6, s6, 1
+            0xBF09_8406, // s_cmp_ge_u32 s6, 4
+            0xBF85_0001, // s_cbranch_scc1 out
+            0xBF82_FFFC, // s_branch loop
+            0x3402_0082, // out: v_lshlrev_b32 v1, 2, v0
+            0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+            0xD834_0000,
+            0x0000_0201, // ds_write_b32 v1, v2
+            0xD760_0007,
+            0x0001_7F02, // v_readlane_b32 s7, v2, 63
+            0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        true,
+        128,
+    );
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let l = pair_lowered(&native, &p, &HashSet::new());
+    assert_eq!(l.wave_size, Some(32));
+    assert!(l.pair_spin_meets >= 1, "the lane read meets on the counter");
+    assert!(l.group_sync_blocks.is_empty(), "{:?}", l.group_sync_blocks);
+}
+
 /// Which LDS accesses need the host waves of their console wave to meet
 /// ([`lower::LdsOrder`]): before a barrier a lane writes its dword and reads it back (the
 /// order counts); after it the lanes read and add with atomics only (it does not: a read
