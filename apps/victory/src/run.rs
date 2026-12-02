@@ -755,7 +755,7 @@ impl LateDlls {
             if let Some(base) = image_named(file) {
                 return Ok(Some(base));
             }
-            let new = {
+            let (new, bound_err) = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
                 let new = victory_loader::load_title_dll(
@@ -773,19 +773,40 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let mut bound_err = None;
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
-                    show(name, dll.bind_imports(&resolver, self.policy)?);
-                    let path = victory_loader::file_in(&self.title_dir, name).unwrap_or_else(|| self.title_dir.join(name));
-                    set_image_path(dll.base(), &path);
+                    match dll.bind_imports(&resolver, self.policy) {
+                        Ok(report) => {
+                            show(name, report);
+                            let path = victory_loader::file_in(&self.title_dir, name).unwrap_or_else(|| self.title_dir.join(name));
+                            set_image_path(dll.base(), &path);
+                        }
+                        Err(err) => {
+                            bound_err = Some(err);
+                            break;
+                        }
+                    }
                 }
-                // Visible before their `DllMain`s run, which may load more.
-                mapped.extend(new.iter().cloned());
-                new
+                if bound_err.is_none() {
+                    // Visible before their `DllMain`s run, which may load more.
+                    mapped.extend(new.iter().cloned());
+                }
+                (new, bound_err)
             };
+            if let Some(error) = bound_err {
+                // A bind that failed partway: unmap all of this load, and
+                // forget the paths set for those bound before it.
+                for (_, dll) in new {
+                    forget_image(dll.base());
+                    // SAFETY: never attached, and no title code holds it yet.
+                    unsafe { dll.unload() };
+                }
+                return Err(error);
+            }
             let failed = new.iter().enumerate().find_map(|(i, (name, dll))| {
                 // SAFETY: bound above, dependencies attached first.
                 let attached = unsafe { dll.attach() };
@@ -829,23 +850,29 @@ struct LoaderLock {
 #[cfg(windows)]
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
+        /// Lets go of one hold when dropped, so a panic in `f` frees it too.
+        struct Guard<'a>(&'a LoaderLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
+        }
+
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut owner = lock();
+            let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             while owner.0.is_some_and(|o| o != me) {
                 owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
-        }
-        result
+        let _guard = Guard(self);
+        f()
     }
 }
 
@@ -905,6 +932,19 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn loader_lock_is_released_when_its_holder_panics() {
+        let lock = Arc::new(super::LoaderLock::default());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock.hold(|| lock.hold(|| panic!("a DllMain that panics")));
+        }));
+        assert!(panicked.is_err());
+        let theirs = lock.clone();
+        let other = std::thread::spawn(move || theirs.hold(|| 7));
+        assert_eq!(other.join().unwrap(), 7);
+        assert_eq!(lock.hold(|| 8), 8);
     }
 
     #[test]
