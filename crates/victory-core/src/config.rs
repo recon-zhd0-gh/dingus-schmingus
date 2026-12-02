@@ -136,10 +136,19 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    default_dir_from(name, |k| std::env::var_os(k))
+}
+
+/// [`default_dir`] over `env`. An empty variable means unset, so it cannot
+/// turn the default into a path relative to the working directory.
+fn default_dir_from(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = non_empty("LOCALAPPDATA")
+        .or_else(|| non_empty("XDG_CACHE_HOME"))
+        .or_else(|| non_empty("HOME").map(|h| h.join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
@@ -204,6 +213,35 @@ mod tests {
         assert_eq!(
             explicit_config_path(set),
             Some(PathBuf::from("custom.toml"))
+        );
+    }
+
+    #[test]
+    fn default_dir_ignores_empty_env_vars() {
+        fn env(
+            local: &'static str,
+            xdg: &'static str,
+            home: &'static str,
+        ) -> impl Fn(&str) -> Option<OsString> {
+            move |k: &str| match k {
+                "LOCALAPPDATA" => Some(local.into()),
+                "XDG_CACHE_HOME" => Some(xdg.into()),
+                "HOME" => Some(home.into()),
+                _ => None,
+            }
+        }
+        assert_eq!(
+            default_dir_from("cache", env("", "", "home")).unwrap(),
+            Path::new("home").join(".cache").join("victory").join("cache")
+        );
+        assert_eq!(
+            default_dir_from("cache", env("", "xdg", "home")).unwrap(),
+            Path::new("xdg").join("victory").join("cache")
+        );
+        assert!(default_dir_from("cache", env("", "", "")).is_err());
+        assert_eq!(
+            default_dir_from("data", env("local", "xdg", "home")).unwrap(),
+            Path::new("local").join("victory").join("data")
         );
     }
 
