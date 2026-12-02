@@ -549,12 +549,23 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Reads `queued` strictly before `started` so a concurrent submit worker that
+/// increments `STARTED` before decrementing `QUEUED` can never be under-counted.
+fn current_started_with(queued: impl FnOnce() -> u64, started: impl FnOnce() -> u64) -> u64 {
+    let queued = queued();
+    started().saturating_add(queued)
+}
+
+/// Upper bound on submissions started or queued for the host.
+pub(crate) fn current_started() -> u64 {
+    current_started_with(crate::queue::queued, || STARTED.load(Ordering::Acquire))
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = current_started();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -569,8 +580,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = current_started();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -585,8 +595,7 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
     if objects.is_empty() {
         return;
     }
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = current_started();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
         drop(objects);
@@ -1633,6 +1642,39 @@ mod tests {
             steps += 1;
         }
         assert_eq!((shed, steps), (super::DLSS_SHED_MOST, 4));
+    }
+
+    /// The retirement watermark reads `QUEUED` before `STARTED`: a submit
+    /// worker that begins a submission (`STARTED` up) and then takes it out of
+    /// the line (`QUEUED` down) between the two reads is counted twice, never
+    /// not at all.
+    #[test]
+    fn current_started_reads_queued_before_started() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let step = AtomicU64::new(0);
+        let started = AtomicU64::new(10);
+        let queued = AtomicU64::new(1);
+        let total = super::current_started_with(
+            || {
+                assert_eq!(step.fetch_add(1, Ordering::SeqCst), 0, "queued is read first");
+                let q = queued.load(Ordering::Acquire);
+                // The worker runs in between: it begins the submission, then
+                // takes it out of the line.
+                started.fetch_add(1, Ordering::AcqRel);
+                queued.fetch_sub(1, Ordering::Release);
+                q
+            },
+            || {
+                assert_eq!(step.fetch_add(1, Ordering::SeqCst), 1, "started is read second");
+                started.load(Ordering::Acquire)
+            },
+        );
+        assert_eq!(step.load(Ordering::SeqCst), 2);
+        assert!(total >= 11, "under-counted: {total}");
+        assert_eq!(total, 12);
+        // No race: the plain sum, and saturation at the top.
+        assert_eq!(super::current_started_with(|| 2, || 10), 12);
+        assert_eq!(super::current_started_with(|| 1, || u64::MAX), u64::MAX);
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
