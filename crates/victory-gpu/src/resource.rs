@@ -1362,6 +1362,11 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// The submission that carried its first upload (0: none sent yet):
+    /// until that has finished, a pooled host copy still holds the bytes of
+    /// whatever had its place before ([`HostTexture::landed`]). Ported from
+    /// Androtim/MiniVI 73f4cc8.
+    sent: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -3653,6 +3658,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
             census: Default::default(),
         }
@@ -3679,10 +3685,52 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            sent: std::sync::atomic::AtomicU64::new(0),
             flags,
             census: Default::default(),
         }
     }
+
+    /// Whether its contents come from title memory ([`fills`]).
+    pub(crate) fn filled(&self) -> bool {
+        self.filled
+    }
+
+    /// An upload into it is in the submission being made now
+    /// (`crate::host::submissions`): the first one is kept.
+    pub(crate) fn note_sent(&self) {
+        note_sent_at(&self.sent, crate::host::submissions().0);
+    }
+
+    /// The submission that carried its first upload (0: none yet).
+    pub(crate) fn sent_submission(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether its first upload has run on the card: that submission has
+    /// finished, or the copy queue of `crate::texture::ahead` filled it.
+    pub(crate) fn landed(&self) -> bool {
+        upload_landed(&self.sent, crate::texture::ahead::is_done(&self.ahead), crate::host::submissions().1)
+    }
+}
+
+/// Notes `submission` as the one of a host copy's first upload in `sent`, if
+/// none was noted yet (at least 1: 0 is "none").
+#[cfg(any(windows, test))]
+fn note_sent_at(sent: &std::sync::atomic::AtomicU64, submission: u64) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let _ = sent.compare_exchange(0, submission.max(1), Release, Relaxed);
+}
+
+/// Whether the first upload noted in `sent` has run: the copy queue's did
+/// (`ahead_done`), or its submission is among the `finished` ones.
+#[cfg(any(windows, test))]
+fn upload_landed(sent: &std::sync::atomic::AtomicU64, ahead_done: bool, finished: u64) -> bool {
+    if ahead_done {
+        return true;
+    }
+    let sent = sent.load(std::sync::atomic::Ordering::Acquire);
+    sent != 0 && finished >= sent
 }
 
 #[cfg(windows)]
@@ -4134,6 +4182,35 @@ pub(crate) fn show_whole_from(this: This, level: u32) -> bool {
 #[cfg(windows)]
 pub(crate) fn shown_whole_from(this: This) -> u32 {
     if this.is_null() { 0 } else { resource(this).host.partly.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+#[cfg(test)]
+mod safe_show {
+    use super::{note_sent_at, upload_landed};
+    use std::sync::atomic::AtomicU64;
+
+    /// A host copy is there once the submission of its first upload has
+    /// finished, or the copy queue filled it; never before an upload was sent.
+    #[test]
+    fn texture_safe_show_tracks_first_sent_submission_and_completion() {
+        let sent = AtomicU64::new(0);
+        // Nothing sent: not there, however many submissions have finished.
+        assert!(!upload_landed(&sent, false, 0));
+        assert!(!upload_landed(&sent, false, u64::MAX));
+        // Filled by the copy queue: there, with no submission of a list.
+        assert!(upload_landed(&sent, true, 0));
+        // Submission 0 is "none": noted as 1.
+        note_sent_at(&sent, 0);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let sent = AtomicU64::new(0);
+        note_sent_at(&sent, 7);
+        // The first upload's submission is kept.
+        note_sent_at(&sent, 9);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 7);
+        assert!(!upload_landed(&sent, false, 6));
+        assert!(upload_landed(&sent, false, 7));
+        assert!(upload_landed(&sent, false, 8));
+    }
 }
 
 #[cfg(test)]

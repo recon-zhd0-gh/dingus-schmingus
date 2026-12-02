@@ -4405,8 +4405,14 @@ impl State {
                 && timed(2, || crate::texture::unchanged(resource, first));
             // Its bytes are in, or on the way there in a list before: shown
             // after a list of ours, which the pass beside the lists has not.
-            let after_list = same && late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource);
-            if same && after_list && list.is_none() {
+            // (Or a pooled host copy whose first upload has not run on the
+            // card yet: `VICTORY_TEXTURE_SAFE_SHOW`.)
+            let unlanded = same && crate::descriptor::host::texture_unlanded(resource, false).is_some();
+            let after_list = same
+                && late
+                && (texture.is_some_and(crate::pool::fresh) || unlanded)
+                && !crate::texture::ahead::there(resource);
+            if same && list.is_none() && (after_list || (shows_other && unlanded)) {
                 hand_back(true, again_in == 1);
                 continue;
             }
@@ -4420,9 +4426,15 @@ impl State {
                     sync.publish.push((index, handle, key));
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
-                        shown(2, || {
-                            let _ = host.mirror(index, handle, true);
-                        });
+                        // (Its first upload still on the card: flipped after
+                        // the list, as an upload of its own would be.)
+                        if unlanded && let Some(list) = list {
+                            shown(2, || host.texture_slot_flip(list, index, handle));
+                        } else {
+                            shown(2, || {
+                                let _ = host.mirror(index, handle, true);
+                            });
+                        }
                     }
                     if after_list {
                         if let Some(handle) = heap.handle(index)
