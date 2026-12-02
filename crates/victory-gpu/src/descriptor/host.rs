@@ -390,14 +390,106 @@ struct Flip {
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
-/// submission with its upload has finished (`VICTORY_SHOW_AFTER=1`; off).
+/// submission with its upload has finished (`VICTORY_SHOW_AFTER=1`; on with
+/// [`safe_show`], else off; `VICTORY_SHOW_AFTER=0`: off).
 /// Shown at once, the lists already on the card read it by index while it is
 /// made: all three losses whose report had the address book (n08, n11, n15)
 /// were page faults in a texture made and shown in the last tenth of a
 /// second.
 pub(crate) fn show_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| parse_show_after(std::env::var_os("VICTORY_SHOW_AFTER").as_deref(), safe_show()))
+}
+
+/// [`show_after`] of the variable's value, `safe` its default.
+fn parse_show_after(value: Option<&std::ffi::OsStr>, safe: bool) -> bool {
+    value.map_or(safe, |v| v != "0")
+}
+
+/// Whether a slot shows a pooled host copy the title fills only once its
+/// first upload has run on the card (`VICTORY_TEXTURE_SAFE_SHOW`; on, `=0`:
+/// off). A texture cut from a pool block holds the bytes of what had its
+/// place before until then: shown earlier, the card samples those, or a page
+/// the pool has since given away. Ported from Androtim/MiniVI 73f4cc8 (pull
+/// request 299).
+pub(crate) fn safe_show() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_safe_show(std::env::var_os("VICTORY_TEXTURE_SAFE_SHOW").as_deref()))
+}
+
+/// [`safe_show`] of the variable's value.
+fn parse_safe_show(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Frames a slot flip waits at most for its texture's first upload
+/// ([`safe_show`]); then it is made all the same.
+const SAFE_SHOW_MAX_WAIT_FRAMES: u64 = 8;
+
+/// Since the start ([`safe_show`]): slots held back until their texture's
+/// first upload had run, flips put off for it, and flips made all the same
+/// after [`SAFE_SHOW_MAX_WAIT_FRAMES`].
+static SAFE_SHOW_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Flips [`safe_show`] put off: heap, slot, record, and the frame of the
+/// first time.
+static SAFE_SHOW_WAITS: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, u32, u64), u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The submission a flip waits for again: that of its texture's first upload
+/// (`sent`, 0: none sent) while it has not finished and the flip has waited
+/// fewer than [`SAFE_SHOW_MAX_WAIT_FRAMES`]; `None`: made now.
+fn requeue_flip_after(sent: u64, finished: u64, waited_frames: u64) -> Option<u64> {
+    (sent != 0 && sent > finished && waited_frames < SAFE_SHOW_MAX_WAIT_FRAMES).then_some(sent)
+}
+
+/// The submission of the first upload of `resource`'s host copy (0: none
+/// sent yet), if it is a pooled copy the title fills whose first upload has
+/// not run ([`safe_show`]); `None`: it may be shown. `make`: the host copy is
+/// made here if it is not yet. (The atomic first: a copy that is there asks
+/// nothing of the runtime.)
+pub(crate) fn texture_unlanded(resource: crate::object::This, make: bool) -> Option<u64> {
+    if !safe_show() {
+        return None;
+    }
+    let copy = if make { crate::resource::host_copy(resource)? } else { crate::resource::made_copy(resource)? };
+    let unlanded = !copy.landed()
+        && copy.filled()
+        && copy.tiled.is_none()
+        && crate::pool::pooled(&copy.texture)
+        && !crate::texture::host_wrote(resource as usize)
+        && !crate::resource::is_aliased(resource);
+    unlanded.then(|| copy.sent_submission())
+}
+
+/// [`texture_unlanded`] of the texture `view` shows (made here if it is not
+/// yet, as [`make`] would).
+fn view_unlanded(view: &View) -> Option<u64> {
+    let shader = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
+        View::Shader(..) => view.clone(),
+        _ => return None,
+    };
+    let View::Shader(resource, _) = shader else {
+        return None;
+    };
+    if crate::resource::buffer_bytes(resource as crate::object::This).is_some() {
+        return None;
+    }
+    texture_unlanded(resource as crate::object::This, true)
+}
+
+/// Logs [`SAFE_SHOW_STATS`] now and then.
+fn log_safe_show(n: u64, what: &str) {
+    if n == 1 || n.is_multiple_of(5000) {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(
+            "{what} (VICTORY_TEXTURE_SAFE_SHOW=0: shown at once), since the start: {} texture slots held back until first GPU upload lands, {} texture slot flips deferred, {} made after {SAFE_SHOW_MAX_WAIT_FRAMES} frames all the same",
+            SAFE_SHOW_STATS[0].load(Relaxed),
+            SAFE_SHOW_STATS[1].load(Relaxed),
+            SAFE_SHOW_STATS[2].load(Relaxed)
+        );
+    }
 }
 
 /// Whether a title slot that would show a texture made while submissions
@@ -4367,7 +4459,9 @@ impl HostHeap {
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
+            && crate::resource::host_resource(resource as crate::object::This).is_some_and(|texture| {
+                crate::pool::fresh(texture) || texture_unlanded(resource as crate::object::This, false).is_some()
+            })
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             return self.texture_slot_show_after(list, index, handle);
@@ -4530,18 +4624,24 @@ impl HostHeap {
             *flips = wait;
             ready
         };
-        // Held back by `show_new_later`: no longer once flipped.
+        // Held back by `show_new_later`: no longer once flipped. (Those
+        // `safe_show` puts off again are held again below.)
+        let mut unpended = Vec::new();
         {
             let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() {
                 for f in &ready {
-                    pending.remove(&(f.heap, f.index, f.key));
+                    if pending.remove(&(f.heap, f.index, f.key)) {
+                        unpended.push((f.heap, f.index, f.key));
+                    }
                 }
             }
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
-        for f in ready {
+        // Put off by `safe_show` until their texture's first upload has run.
+        let mut requeue: Vec<Flip> = Vec::new();
+        for mut f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
                 continue;
@@ -4580,6 +4680,48 @@ impl HostHeap {
                     continue;
                 }
             }
+            // A pooled host copy whose first upload is still on the card:
+            // made when that submission has finished ([`safe_show`]; at
+            // most [`SAFE_SHOW_MAX_WAIT_FRAMES`] later).
+            if safe_show() && !crate::texture::BAKING.get() {
+                let own = (f.heap, f.index, f.key);
+                let unlanded = match placed_texture(&view).unwrap_or_else(|| view.clone()) {
+                    View::Shader(resource, _) => texture_unlanded(resource as crate::object::This, false),
+                    _ => None,
+                };
+                let mut waits = SAFE_SHOW_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                match unlanded {
+                    Some(sent) => {
+                        let now = crate::frame::current();
+                        // (Slots written again while they waited are not
+                        // asked about again: forgotten after a while.)
+                        if waits.len() > 4096 {
+                            waits.retain(|_, since| now.saturating_sub(*since) <= 4 * SAFE_SHOW_MAX_WAIT_FRAMES);
+                        }
+                        let since = *waits.entry(own).or_insert(now);
+                        match requeue_flip_after(sent, finished, now.saturating_sub(since)) {
+                            Some(after) => {
+                                f.after = after;
+                                requeue.push(f);
+                                let n = SAFE_SHOW_STATS[1].fetch_add(1, Relaxed) + 1;
+                                drop(waits);
+                                log_safe_show(n, "texture slot flips deferred");
+                                continue;
+                            }
+                            None => {
+                                if waits.remove(&own).is_some_and(|since| now.saturating_sub(since) >= SAFE_SHOW_MAX_WAIT_FRAMES) {
+                                    SAFE_SHOW_STATS[2].fetch_add(1, Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if !waits.is_empty() {
+                            waits.remove(&own);
+                        }
+                    }
+                }
+            }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
@@ -4612,6 +4754,18 @@ impl HostHeap {
                     flipped += 1;
                 }
             }
+        }
+        if !requeue.is_empty() {
+            {
+                let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                for f in &requeue {
+                    let own = (f.heap, f.index, f.key);
+                    if unpended.contains(&own) {
+                        pending.insert(own);
+                    }
+                }
+            }
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(requeue);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
@@ -5831,6 +5985,53 @@ impl HostHeap {
                         return Some(view);
                     }
                 }
+            }
+            // A pooled host copy whose first upload has not run on the card:
+            // it holds what had its place in the pool before ([`safe_show`]).
+            // The slot shows what it showed (or the neutral texture), and the
+            // new view once that upload's submission has finished; one sent
+            // with none yet waits at least for the next submission, by when
+            // the list that samples it has sent it. (Not in a bake: its own
+            // upload has run when it draws.)
+            if !later
+                && !self.sampler
+                && safe_show()
+                && !crate::texture::BAKING.get()
+                && is_texture_view(&view)
+                && let Some(sent) = view_unlanded(&view)
+            {
+                let own = (std::ptr::from_ref(self) as usize, index, key);
+                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
+                }
+                let old = view_at(shown as u32, (shown >> 32) as u32);
+                let kept = old.as_ref().is_some_and(|old| match kin(old, &view) {
+                    Kin::Same => true,
+                    kin => kin.kept(keep_shown()),
+                });
+                if shown == 0 || !kept {
+                    ages::neutral(old.as_ref(), &view);
+                    #[cfg(feature = "diagnostics")]
+                    note_before(index, shown, "neutral, upload not landed");
+                    self.quick_is(index, 0);
+                    self.made.set(index, 0);
+                    let kept = neutral_for(&view, self.at(index));
+                    self.put(index);
+                    self.clear_twin(index);
+                    NEUTRAL[UPLOAD_WAITS].fetch_add(u64::from(kept.is_some()), std::sync::atomic::Ordering::Relaxed);
+                    self.keep(index, kept);
+                }
+                let after = if sent != 0 { sent } else { crate::host::submissions().0 + 1 };
+                let late = Some(crate::frame::current());
+                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
+                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                let n = SAFE_SHOW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                drop(held);
+                self.unmake_stale(index, stale);
+                log_safe_show(n, "texture slots held back until first GPU upload lands");
+                return Some(view);
             }
             // A texture made while lists sent before it may still run: those
             // read this slot by index, and must not find it ([`show_new_later`]).
@@ -10085,6 +10286,45 @@ mod zero_alloc_tests {
         assert!(heap.kept_in(s0 + 1).is_none());
 
         heap.release_many(heap.id(), &[(s0, 4)]);
+    }
+}
+
+/// `VICTORY_TEXTURE_SAFE_SHOW` (ported from Androtim/MiniVI 73f4cc8).
+#[cfg(test)]
+mod texture_safe_show_policy_tests {
+    use super::{SAFE_SHOW_MAX_WAIT_FRAMES, parse_safe_show, parse_show_after, requeue_flip_after};
+    use std::ffi::OsStr;
+
+    /// On unless `=0`, and `VICTORY_SHOW_AFTER` follows it unless set.
+    #[test]
+    fn safe_show_defaults_on_and_drives_show_after() {
+        assert!(parse_safe_show(None));
+        assert!(parse_safe_show(Some(OsStr::new("1"))));
+        assert!(!parse_safe_show(Some(OsStr::new("0"))));
+        let safe = parse_safe_show(None);
+        assert!(parse_show_after(None, safe));
+        let unsafe_show = parse_safe_show(Some(OsStr::new("0")));
+        assert!(!parse_show_after(None, unsafe_show));
+        // Set: as it says, whatever the other.
+        assert!(!parse_show_after(Some(OsStr::new("0")), true));
+        assert!(parse_show_after(Some(OsStr::new("1")), false));
+        assert!(parse_show_after(Some(OsStr::new("1")), true));
+    }
+
+    /// A flip waits again only for an upload sent and not finished, and not
+    /// past the cap.
+    #[test]
+    fn requeue_target_waits_only_for_inflight_submission() {
+        assert_eq!(requeue_flip_after(12, 10, 0), Some(12));
+        assert_eq!(requeue_flip_after(12, 11, SAFE_SHOW_MAX_WAIT_FRAMES - 1), Some(12));
+        // Nothing sent: nothing to wait for.
+        assert_eq!(requeue_flip_after(0, 10, 0), None);
+        // Finished.
+        assert_eq!(requeue_flip_after(10, 10, 0), None);
+        assert_eq!(requeue_flip_after(9, 10, 0), None);
+        // Waited long enough.
+        assert_eq!(requeue_flip_after(12, 10, SAFE_SHOW_MAX_WAIT_FRAMES), None);
+        assert_eq!(requeue_flip_after(12, 10, SAFE_SHOW_MAX_WAIT_FRAMES + 5), None);
     }
 }
 
