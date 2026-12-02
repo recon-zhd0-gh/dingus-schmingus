@@ -345,6 +345,54 @@ impl Module {
         self.func_ids.contains_key(name)
     }
 
+    /// The arguments of every call of the function `name` (tests).
+    #[cfg(test)]
+    pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> + 'a {
+        self.insts.iter().filter_map(move |inst| match &inst.op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Whether `v` is a select whose other value is this lane's index (`waveGetLaneIndex`): a
+    /// lane index kept in the wave (tests).
+    #[cfg(test)]
+    pub(super) fn is_select_lane_clamp(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Select(_, _, fallback) = self.insts[i as usize].op else {
+            return false;
+        };
+        let V::Inst(fb) = fallback else { return false };
+        matches!(
+            &self.insts[fb as usize].op,
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveGetLaneIndex"
+        )
+    }
+
+    /// The length of the thread-group shared memory array, if one is declared (tests).
+    #[cfg(test)]
+    pub(super) fn tgsm_array_len(&self) -> Option<u32> {
+        self.globals.iter().find_map(|g| match self.types[g.ty.0 as usize] {
+            TypeDef::Array(n, _) if g.space == 3 => Some(n),
+            _ => None,
+        })
+    }
+
+    /// Whether a float add takes the result of a call of the function `call_name` (tests).
+    #[cfg(test)]
+    pub(super) fn has_float_add_of_call(&self, call_name: &str) -> bool {
+        let is_call = |x: V| {
+            matches!(x, V::Inst(ci) if matches!(
+                &self.insts[ci as usize].op,
+                Op::Call(f, _) if self.funcs[*f as usize].name == call_name
+            ))
+        };
+        self.insts.iter().any(|inst| {
+            self.types[inst.ty.0 as usize] == TypeDef::Float
+                && matches!(inst.op, Op::Bin(Bin::Add, a, b) if is_call(a) || is_call(b))
+        })
+    }
+
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {
             return V::Func(i);
