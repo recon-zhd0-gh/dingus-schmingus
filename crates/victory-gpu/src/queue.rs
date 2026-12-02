@@ -895,6 +895,7 @@ impl Written {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
         }
+        crate::fence::written(at as usize, bytes);
     }
 }
 
