@@ -129,6 +129,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_FIRST_INIT",
             // Whether walker loads take an earlier directory lookup of the same page.
             "VICTORY_MEMORY_NEAR",
+            // How legacy multiplies keep `0 × anything = 0` (finite data, exact, bounded, IEEE).
+            "VICTORY_LEGACY_MUL",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

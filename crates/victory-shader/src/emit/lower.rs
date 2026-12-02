@@ -1727,6 +1727,50 @@ pub(super) fn host_rdna() -> u32 {
     }
 }
 
+/// How `v_mul_legacy_f32` and the legacy multiply-adds lower
+/// (`VICTORY_LEGACY_MUL`, see [`legacy_form`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LegacyForm {
+    /// Both factors asked for 0, on every host.
+    Exact,
+    /// As before: the host's forms ([`host_rdna`]'s `LEGACY`, `ZERO_SIGN`)
+    /// with range bounds, else both factors asked.
+    Bounded,
+    /// Only factors that may not be finite data asked (`Module::finite_data`).
+    Data,
+    /// A plain IEEE multiply.
+    Ieee,
+}
+
+fn legacy_form_for(raw: Option<&str>) -> LegacyForm {
+    match raw.map(str::trim) {
+        Some("0" | "exact") => LegacyForm::Exact,
+        Some("bounded") => LegacyForm::Bounded,
+        Some("ieee") => LegacyForm::Ieee,
+        _ => LegacyForm::Data,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_form`], for its thread only.
+    pub(super) static TEST_LEGACY: std::cell::Cell<Option<LegacyForm>> = const { std::cell::Cell::new(None) };
+}
+
+/// How legacy multiplies lower (`VICTORY_LEGACY_MUL`): by default (`data`)
+/// without a zero guard where both factors are finite data, and with one
+/// where only one is; `0` or `exact` asks both factors on every host;
+/// `bounded` as before (the host's forms and range bounds); `ieee` a plain
+/// multiply. Part of the translation's fingerprint and the shader cache's key.
+fn legacy_form() -> LegacyForm {
+    #[cfg(test)]
+    if let Some(form) = TEST_LEGACY.get() {
+        return form;
+    }
+    static FORM: std::sync::OnceLock<LegacyForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| legacy_form_for(std::env::var("VICTORY_LEGACY_MUL").ok().as_deref()))
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -5170,17 +5214,49 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9 ([`legacy_form`]).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let bits = host_rdna();
-        if bits & super::rdna::LEGACY != 0 {
+        let form = legacy_form();
+        if form == LegacyForm::Ieee {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        // Finite data: a product is not 0 only where one factor is 0 and the
+        // other an infinity or no number, so only a factor that may be one
+        // makes the other asked (the sign of a 0 product is the IEEE one).
+        // Not on AMD, whose own forms are checked with range bounds below;
+        // on NVIDIA whatever `host_float` holds.
+        if form == LegacyForm::Data && !(host_is_amd() && bits & super::rdna::LEGACY != 0) {
+            let (fa, fb) = (self.s.m.finite_data(a), self.s.m.finite_data(b));
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let z = match (fa, fb) {
+                (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+                (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+                _ if bits & super::rdna::LEGACY != 0 => {
+                    let (a, b) = (self.unary(6, a), self.unary(6, b));
+                    let least = self.binary(36, a, b);
+                    self.s.m.cmp(c, pred::OEQ, least, zero)
+                }
+                _ => {
+                    let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                    let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                    self.s.m.bin(c, Bin::Or, az, bz)
+                }
+            };
+            return self.s.m.select(c, z, zero, m);
+        }
+        if form != LegacyForm::Exact && bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b {
                 // Never -0.
                 return self.s.m.bin(c, Bin::Mul, a, b);
@@ -15232,6 +15308,88 @@ mod tests {
             vec![buffer],
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn legacy_form_for_defaults_to_data_and_honors_kill_switches() {
+        use super::{LegacyForm, legacy_form_for};
+        assert_eq!(legacy_form_for(None), LegacyForm::Data);
+        assert_eq!(legacy_form_for(Some("data")), LegacyForm::Data);
+        assert_eq!(legacy_form_for(Some("0")), LegacyForm::Exact);
+        assert_eq!(legacy_form_for(Some(" 0 ")), LegacyForm::Exact);
+        assert_eq!(legacy_form_for(Some("exact")), LegacyForm::Exact);
+        assert_eq!(legacy_form_for(Some("bounded")), LegacyForm::Bounded);
+        assert_eq!(legacy_form_for(Some("ieee")), LegacyForm::Ieee);
+    }
+
+    /// The zero guards of `v_mul_legacy_f32` by form, without a host's forms
+    /// and with NVIDIA's (whose `LEGACY` must not keep the finite-data form
+    /// from it): none for two factors of data, one select asking only the
+    /// finite factor for a reciprocal's product, also where the reciprocal
+    /// reaches it as bits through a select (a `v_cndmask_b32`).
+    #[test]
+    fn legacy_mul_data_form_guards_only_factors_that_may_not_be_finite() {
+        use super::super::bitcode::census::{self, KINDS};
+        use super::LegacyForm::{self, Bounded, Data, Exact, Ieee};
+        let kind = |name: &str| KINDS.iter().position(|&k| k == name).unwrap();
+        let (select, arith) = (kind("select"), kind("arith"));
+        // As `lowers_valu`: s0..s3 (root constants) in v1..v4, v0 stored.
+        let counts = |body: &[u32], form: LegacyForm, bits: u32| {
+            let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000];
+            words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+            words.extend_from_slice(body);
+            words.extend_from_slice(&[0xE070_0000, 0x8002_0000, S_ENDPGM]);
+            let constants = RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let buffer = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let was_rdna = super::TEST_RDNA.replace(Some(bits));
+            let was_form = super::TEST_LEGACY.replace(Some(form));
+            let lowered = census::counting(|| {
+                lower_with(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer])
+            });
+            super::TEST_LEGACY.set(was_form);
+            super::TEST_RDNA.set(was_rdna);
+            census::take(&lowered.unwrap().dxil).expect("census recorded").counts
+        };
+        const MUL_LEGACY: [u32; 2] = [0xD507_0000, 0x0002_0501]; // v_mul_legacy_f32 v0, v1, v2
+        const RCP: u32 = 0x7E02_5501; // v_rcp_f32 v1, v1
+        let finite = MUL_LEGACY.to_vec();
+        let rcp = [&[RCP][..], &MUL_LEGACY].concat();
+        let guarded = [
+            &[
+                RCP,
+                0x7C08_0903, // v_cmp_gt_f32 vcc, v3, v4
+                0x0202_0303, // v_cndmask_b32 v1, v3, v1, vcc
+            ][..],
+            &MUL_LEGACY,
+        ]
+        .concat();
+        let nvidia = super::super::HOST_FLOAT_DEFAULT;
+        assert_ne!(nvidia & super::super::rdna::LEGACY, 0, "NVIDIA's default writes the legacy form");
+        for bits in [0, nvidia] {
+            let ieee = counts(&finite, Ieee, bits);
+            assert_eq!(counts(&finite, Data, bits)[select], ieee[select], "bits {bits}: data needs no guard");
+            assert_eq!(counts(&finite, Exact, bits)[select], ieee[select] + 1, "bits {bits}: exact");
+            assert_eq!(counts(&finite, Bounded, bits)[select], ieee[select] + 1, "bits {bits}: bounded");
+            for (name, body) in [("rcp", &rcp), ("guarded rcp", &guarded)] {
+                let ieee = counts(body, Ieee, bits);
+                let data = counts(body, Data, bits);
+                assert_eq!(data[select], ieee[select] + 1, "bits {bits}: {name} keeps one guard");
+                // One compare (of the finite factor), no OR of two.
+                assert_eq!(data[arith], ieee[arith] + 1, "bits {bits}: {name} asks one factor");
+            }
+        }
     }
 
     #[test]

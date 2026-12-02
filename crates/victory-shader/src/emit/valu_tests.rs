@@ -2042,7 +2042,11 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         let mut written = Vec::new();
         for bits in [0, super::rdna::ALL] {
             lower::TEST_RDNA.set(Some(bits));
+            // The spelled-out form against the RDNA ones (not finite data).
+            let form = if bits == 0 { lower::LegacyForm::Exact } else { lower::LegacyForm::Bounded };
+            lower::TEST_LEGACY.set(Some(form));
             let shader = build_valu_cs(&body);
+            lower::TEST_LEGACY.set(None);
             lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
@@ -2108,7 +2112,12 @@ fn host_forms_give_what_the_spelled_out_ones_give() {
         let mut written = Vec::new();
         for bits in [0, bits] {
             lower::TEST_RDNA.set(Some(bits));
+            // Bit-exact forms only (finite data drops the guards of loaded
+            // NaNs, infinities and -0 on purpose).
+            let form = if bits == 0 { lower::LegacyForm::Exact } else { lower::LegacyForm::Bounded };
+            lower::TEST_LEGACY.set(Some(form));
             let shader = build_valu_cs(&body);
+            lower::TEST_LEGACY.set(None);
             lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
