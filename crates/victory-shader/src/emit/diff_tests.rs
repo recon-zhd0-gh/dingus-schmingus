@@ -1018,7 +1018,11 @@ fn float_semantics_are_the_consoles() {
                     : i == 2 ? k.w - 3.14159274 : k.w + 1.57079637;
             outb.Store(64 + 4 * i, asuint(i == 3 ? cos(r) : sin(r)));
         }"#;
-    let cs = translate(&compile(&console, &dir, src, "cs", "cs_6_5")).unwrap();
+    // The console's `0 × NaN` of a loaded NaN: the exact legacy multiply.
+    let was = super::lower::TEST_LEGACY.replace(Some(super::lower::LegacyForm::Exact));
+    let cs = translate(&compile(&console, &dir, src, "cs", "cs_6_5"));
+    super::lower::TEST_LEGACY.set(was);
+    let cs = cs.unwrap();
     let (root, pso) = host.compute_pipeline(&cs).unwrap();
     // 1e30, NaN, 3.5, 0.
     let k = [1e30f32.to_bits(), 0x7FC0_0000, 3.5f32.to_bits(), 0];
