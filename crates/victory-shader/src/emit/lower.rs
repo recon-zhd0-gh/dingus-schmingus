@@ -95,6 +95,9 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    /// Console wave meetings emitted as an LDS counter and a spin ([`with_pair_meetings`]).
+    #[cfg(test)]
+    pub pair_spin_meets: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -408,6 +411,10 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
+    /// With `pairs` and no loop a lane can be cut out of: per IR block whether every thread of
+    /// the group runs it (wave-wide branches taken alike), so a meeting there is a group
+    /// barrier, not a spin on the console wave's counter ([`Lower::meet`]).
+    group_uniform_blocks: Option<Vec<bool>>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -513,6 +520,8 @@ struct Lower<'a> {
     half_meet_count: u32,
     #[cfg(test)]
     group_sync_blocks: Vec<usize>,
+    #[cfg(test)]
+    pair_spin_meets: u32,
     /// The last iteration count made ([`Lower::count_iteration`]): its value and the limit.
     last_count: Option<(V, V)>,
     /// Blocks run by a lane that left a loop of a walk over title memory at [`LOOP_LIMIT`]
@@ -2229,8 +2238,11 @@ impl<'a> Lower<'a> {
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+        // program there, `abort_block`). With console waves meeting on their own, the same
+        // reasoning finds the blocks every thread of the group reaches, where they meet at a
+        // group barrier instead.
+        let has_barrier = insts().any(|i| i.name() == "s_barrier");
+        let (fence_only, group_uniform_blocks) = if pairs.is_some() || has_barrier {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -2249,17 +2261,22 @@ impl<'a> Lower<'a> {
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others)
             let all = all_lane_blocks_of(x.st, pairs.is_some());
-            (0..p.blocks.len())
-                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
-                .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
-                })
-                .collect()
+            let fence_only: HashSet<usize> = if has_barrier {
+                (0..p.blocks.len())
+                    .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                    .filter(|&b| {
+                        cut_short
+                            || all
+                                .as_ref()
+                                .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            (fence_only, if pairs.is_some() && !cut_short { all } else { None })
         } else {
-            HashSet::new()
+            (HashSet::new(), None)
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -2424,6 +2441,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
+            group_uniform_blocks,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2470,6 +2488,8 @@ impl<'a> Lower<'a> {
             half_meet_count: 0,
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
+            #[cfg(test)]
+            pair_spin_meets: 0,
             last_count: None,
             cut_exits: Vec::new(),
         }
@@ -3229,6 +3249,8 @@ impl<'a> Lower<'a> {
             half_meets: self.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.group_sync_blocks,
+            #[cfg(test)]
+            pair_spin_meets: self.pair_spin_meets,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -5412,12 +5434,21 @@ impl<'a> Lower<'a> {
     /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
     /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
     /// 11.9 ms a frame for one such compute pass alone.) The code
-    /// after it is in a new block ([`Self::cur`]).
+    /// after it is in a new block ([`Self::cur`]). In a block every thread of the group runs
+    /// ([`Self::group_uniform_meet`]) it is a group barrier even so: all arrive there.
     fn meet(&mut self) {
-        if self.pairs.is_none() {
+        if self.pairs.is_none() || self.group_uniform_meet() {
             let c = self.cur;
+            #[cfg(test)]
+            if self.pairs.is_some() {
+                self.group_sync_blocks.push(self.cur_ir);
+            }
             self.group_sync(c);
             return;
+        }
+        #[cfg(test)]
+        {
+            self.pair_spin_meets += 1;
         }
         let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
         let fence = self.s.m.i32(8);
@@ -5458,6 +5489,18 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(n, vec![(zero, c), (n1, wait)]);
         self.cur = done;
         self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+    }
+
+    /// With `pairs`: every thread of the group runs the IR block being lowered (no wave-wide
+    /// branch taken apart by the console waves before it, no loop a lane can be cut out of),
+    /// so its meetings are group barriers. Those leave the meeting counter as it is: an
+    /// exchange there meets once more after its reads, before the buffer is written again.
+    fn group_uniform_meet(&self) -> bool {
+        self.pairs.is_some()
+            && self
+                .group_uniform_blocks
+                .as_ref()
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
     }
 
     /// With `pairs`: the LDS dword of this console wave's meeting counter (made in the entry
@@ -5532,10 +5575,12 @@ impl<'a> Lower<'a> {
             let ptr = self.s.m.element(c, lds, dword);
             self.s.m.store(c, ptr, x);
         }
+        // (a group barrier does not count the meeting: the next exchange takes the same buffer)
+        let uniform_pair = self.group_uniform_meet();
         self.meet();
         let c = self.cur;
         let two = self.s.m.i32(2);
-        (0..mine.len())
+        let out: Vec<(V, V)> = (0..mine.len())
             .map(|w| {
                 let k = self.s.m.i32(w as u32);
                 let lo = self.s.m.bin(c, Bin::Add, at, k);
@@ -5543,7 +5588,11 @@ impl<'a> Lower<'a> {
                 let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
                 (self.s.m.load(c, p0), self.s.m.load(c, p1))
             })
-            .collect()
+            .collect();
+        if uniform_pair {
+            self.meet();
+        }
+        out
     }
 
     /// A group barrier with an LDS fence in `block`.
@@ -10619,6 +10668,9 @@ impl<'a> Lower<'a> {
                     // (console waves meeting on their own: a buffer of the next meeting, which
                     // needs no second meeting before it is written again)
                     let k = if self.pairs.is_some() { self.exchange_dword() } else { self.exchange_pair(slot) };
+                    // (a group barrier in place of the meeting leaves the buffer to the next
+                    // exchange: a second one after the read)
+                    let uniform_pair = !self.half_meet && self.group_uniform_meet();
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -10634,7 +10686,7 @@ impl<'a> Lower<'a> {
                     let r = self.s.m.load(c2, ptr);
                     if self.half_meet {
                         let _ = self.order_waves(c2, self.reached_by_group());
-                    } else if self.pairs.is_none() {
+                    } else if self.pairs.is_none() || uniform_pair {
                         self.meet();
                     }
                     return int(self, r);
