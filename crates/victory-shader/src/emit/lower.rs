@@ -39,6 +39,8 @@ fn loop_trips() -> bool {
 mod buffer_store;
 #[cfg(test)]
 mod buffer_store_tests;
+#[cfg(test)]
+mod safety_tests;
 
 type Why = &'static str;
 
@@ -603,9 +605,21 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// a console wave takes together ([`Structured::wide`]) count as per-lane branches too, as
 /// two console waves of one group may take them different ways.
 fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
+    all_lane_blocks_in(st, group, PAIR_MEETINGS.get())
+}
+
+/// [`all_lane_blocks`] with a branch that closes a loop always in its own region, whether or
+/// not console waves meet on their own: a lane that left a loop no longer holds the values a
+/// read of inactive lanes (`v_permlane[x]16` FI) would take from it.
+fn all_lane_blocks_native(st: &Structured) -> Option<Vec<bool>> {
+    all_lane_blocks_in(st, false, true)
+}
+
+/// [`all_lane_blocks_of`] with the loop-closing branches in their regions when `loops`.
+fn all_lane_blocks_in(st: &Structured, group: bool, loops: bool) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions_of(st, group)? {
+    for (_, region) in lane_regions_of(st, group, loops)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -618,7 +632,7 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
 fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in lane_regions_of(st, true)? {
+    for (_, region) in lane_regions_of(st, true, PAIR_MEETINGS.get())? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -630,15 +644,15 @@ fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    lane_regions_of(st, false)
+    lane_regions_of(st, false, PAIR_MEETINGS.get())
 }
 
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
-/// With console waves meeting on their own ([`with_pair_meetings`]), a branch that closes a
-/// loop (the code leads back to it) is in its own region: a lane that left the loop does not
-/// run it again. (Not yet for the other programs: their translations stay as they were.)
-fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    let loops = PAIR_MEETINGS.get();
+/// With `loops` (console waves meeting on their own, [`with_pair_meetings`], or a read of
+/// inactive lanes, [`all_lane_blocks_native`]), a branch that closes a loop (the code leads
+/// back to it) is in its own region: a lane that left the loop does not run it again. (Not yet
+/// for the other programs: their translations stay as they were.)
+fn lane_regions_of(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -1759,6 +1773,10 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's look at the next translated module before it is encoded, taken (once) by
+    /// [`Lower::run`], for its thread only.
+    pub(super) static INSPECT_MODULE: std::cell::Cell<Option<fn(&super::bitcode::Module)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// What in a program takes the console's wave size (32 or 64 lanes), each named once, in order:
@@ -2789,14 +2807,14 @@ impl<'a> Lower<'a> {
         let sfx = if float { "f32" } else { "i32" };
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                let (k0, unsigned) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                 let r = self.s.op(
                     c,
                     &format!("wavePrefixOp.{sfx}"),
                     Attr::NoUnwind,
                     ty,
                     121,
-                    &[arg, k0, k1],
+                    &[arg, k0, unsigned],
                 );
                 if inclusive {
                     self.s.m.bin(c, Bin::Add, r, arg)
@@ -3084,13 +3102,13 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (the triangle clip's collection program uses all 32 KiB).
+        if self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, "LDS past the host's 32 KiB"));
+        }
         if self.half_meet {
             // The meet table starts at zero, then the wave counter, before any thread leaves.
             self.zero_meet_slots();
             let _ = self.wave_base();
-        }
-        if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
-            return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -3228,6 +3246,10 @@ impl<'a> Lower<'a> {
             for (n, v) in MEET_SITES.iter().zip([self.meets, self.lds_reads, self.lds_writes]) {
                 n.store(v, std::sync::atomic::Ordering::Relaxed);
             }
+        }
+        #[cfg(test)]
+        if let Some(inspect) = INSPECT_MODULE.take() {
+            inspect(&self.s.m);
         }
         Ok(Lowered {
             wave_size,
@@ -9764,7 +9786,13 @@ impl<'a> Lower<'a> {
         {
             self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
-            self.read_lane(x, src)
+            // A row shift's source past the row is not read (WaveReadLaneAt past the wave is
+            // undefined): such a lane reads itself, and its result is dropped or zeroed below.
+            let safe = match inside {
+                Some(in_row) => self.s.m.select(c, in_row, src, lane),
+                None => src,
+            };
+            self.read_lane(x, safe)
         };
         let mut enable = None;
         if let Some(inside) = inside {
@@ -10568,7 +10596,7 @@ impl<'a> Lower<'a> {
                 self.cross_lane(false)?;
                 let fetch_inactive = v.opsel & 1 != 0;
                 if fetch_inactive
-                    && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                    && !all_lane_blocks_native(self.x.st).is_some_and(|all| all[self.cur_ir])
                 {
                     // DXIL cannot read the last VGPR value of a host invocation
                     // that has left through a lane branch. A guard keeps it here.
