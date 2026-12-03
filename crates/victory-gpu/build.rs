@@ -9,11 +9,12 @@ include!("lockfile.rs");
 
 use std::path::{Path, PathBuf};
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn files(dir: &Path, out: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+    dirs.push(dir.to_path_buf());
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            files(&path, out);
+            files(&path, out, dirs);
         } else {
             out.push(path);
         }
@@ -31,8 +32,14 @@ fn main() {
         root.join("rust-toolchain.toml"),
     ];
     let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
+    // Every folder of the sources too (`emit/` and the rest): a file added or taken out of one
+    // changes the translator as much as an edit does.
+    let mut dirs = Vec::new();
+    files(&source, &mut all, &mut dirs);
+    dirs.sort();
+    for dir in dirs {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {

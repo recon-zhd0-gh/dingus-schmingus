@@ -205,6 +205,68 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 mod tests {
     use super::*;
 
+    /// A one-row render target `width` pixels wide, left in the render-target state.
+    fn create_render_target(host: &Host, width: u64, format: DXGI_FORMAT) -> ID3D12Resource {
+        let mut resource = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: a valid description and heap; the out pointer is ours.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut resource,
+                )
+                .unwrap()
+        };
+        resource.unwrap()
+    }
+
+    /// Closes and runs `list` after copying the first three RGBA8 pixels of
+    /// `output` (in the render-target state) out, and returns them.
+    fn readback_rgba(host: &Host, list: crate::host::HostList, output: &ID3D12Resource) -> [u8; 12] {
+        // SAFETY: an open list; `output` is in the render-target state and
+        // moves to copy-source before the copy; the buffer is read after the
+        // list has run.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                output,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::capture::read_back(&host.device, &list.list, output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
+            buffer.Unmap(0, None);
+            pixels
+        }
+    }
+
     #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
         let Some(host) = crate::host::host() else {
@@ -214,44 +276,11 @@ mod tests {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let mut compositor = Composer::new(host, format).unwrap();
         let list = host.new_list().unwrap();
-        let texture = |width: u64| -> ID3D12Resource {
-            let mut resource = None;
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: width,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                ..Default::default()
-            };
-            unsafe {
-                host.device
-                    .CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        None,
-                        &mut resource,
-                    )
-                    .unwrap()
-            };
-            resource.unwrap()
-        };
         // A half-red base at one resolution. The overlay at output resolution
         // contains transparent, half-opaque green and fully opaque blue pixels.
-        let base = texture(1);
-        let overlay = texture(3);
-        let output = texture(3);
+        let base = create_render_target(host, 1, format);
+        let overlay = create_render_target(host, 3, format);
+        let output = create_render_target(host, 3, format);
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let cmds = &list.list;
@@ -287,32 +316,84 @@ mod tests {
                     [1.0, 1.0],
                 )
                 .unwrap();
-            cmds.ResourceBarrier(&[crate::host::transition(
-                &output,
-                target,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            let (buffer, footprint) =
-                crate::capture::read_back(&host.device, cmds, &output).unwrap();
-            list.close();
-            host.execute(&[&list]);
-            host.device.GetDeviceRemovedReason().unwrap();
-            let mut mapped = std::ptr::null_mut();
-            buffer.Map(0, None, Some(&mut mapped)).unwrap();
-            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
-            let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
-            buffer.Unmap(0, None);
-            for (actual, expected) in pixels
-                .iter()
-                .zip([128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255])
-            {
-                assert!(
-                    actual.abs_diff(expected) <= 1,
-                    "unexpected composite {pixels:?}"
-                );
-            }
-            eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+        let pixels = readback_rgba(host, list, &output);
+        for (actual, expected) in pixels
+            .iter()
+            .zip([128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255])
+        {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "unexpected composite {pixels:?}"
+            );
+        }
+        eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
+    }
+
+    /// NaN and +Inf in either plane never come out white, nor take the other
+    /// plane's colour with them.
+    #[test]
+    fn nan_and_inf_inputs_avoid_white_frame_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping NaN display-plane readback: no D3D12 device");
+            return;
+        };
+        let out_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let hdr_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let mut compositor = Composer::new(host, out_format).unwrap();
+        let list = host.new_list().unwrap();
+        let scene = create_render_target(host, 3, hdr_format);
+        let overlay = create_render_target(host, 3, hdr_format);
+        let output = create_render_target(host, 3, out_format);
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let cmds = &list.list;
+        // SAFETY: an open list; live textures, each in the state the barriers say.
+        unsafe {
+            let scene_rtv = host.rtv(Some(&scene), None);
+            let overlay_rtv = host.rtv(Some(&overlay), None);
+            // Pixel 0: NaN scene, transparent overlay: black, not white.
+            // Pixel 1: +Inf scene, opaque blue overlay: +Inf * (1 - 1) is no NaN; blue.
+            // Pixel 2: red scene, NaN overlay: the scene's red stays.
+            let scene_px = [
+                [f32::NAN, f32::NAN, f32::NAN, 1.0],
+                [f32::INFINITY, f32::INFINITY, f32::INFINITY, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+            ];
+            let overlay_px = [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [f32::NAN, f32::NAN, f32::NAN, f32::NAN],
+            ];
+            for (i, (sc, ov)) in scene_px.iter().zip(&overlay_px).enumerate() {
+                let rect = windows::Win32::Foundation::RECT {
+                    left: i as i32,
+                    right: i as i32 + 1,
+                    top: 0,
+                    bottom: 1,
+                };
+                cmds.ClearRenderTargetView(scene_rtv, sc, Some(&[rect]));
+                cmds.ClearRenderTargetView(overlay_rtv, ov, Some(&[rect]));
+            }
+            cmds.ResourceBarrier(&[
+                crate::host::transition(&scene, target, read),
+                crate::host::transition(&overlay, target, read),
+            ]);
+            compositor
+                .record(
+                    host,
+                    0,
+                    cmds,
+                    [(&scene, hdr_format), (&overlay, hdr_format)],
+                    &output,
+                    (3, 1),
+                    [1.0, 1.0],
+                )
+                .unwrap();
+        }
+        let pixels = readback_rgba(host, list, &output);
+        eprintln!("D3D12 NaN/Inf display-plane readback RGBA: {pixels:?}");
+        assert_eq!(pixels, [0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255]);
     }
 }
 
@@ -348,5 +429,20 @@ mod fit_tests {
     fn presentation_shaders_compile() {
         compile(s!("vs"), s!("vs_5_1")).unwrap();
         compile(s!("ps"), s!("ps_5_1")).unwrap();
+    }
+
+    /// NaN comes out black (not white) and each plane is made clean before
+    /// the blend, so `+Inf * 0` is no NaN behind an opaque overlay.
+    #[test]
+    fn planes_are_made_clean_before_the_blend() {
+        let source = super::SOURCE;
+        assert!(source.contains("> 0x7F800000u ? 0.0 : saturate(x)"), "clean1 must take NaN to 0.0");
+        assert!(
+            source.contains("clean(clean(o.rgb) + clean(s.rgb) * (1 - clean1(o.a)))"),
+            "the planes must be made clean before the blend"
+        );
+        // The letterbox and the single plane stay.
+        assert!(source.contains("cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; };"));
+        assert!(source.contains("single != 0 ? float4(0, 0, 0, 0)"));
     }
 }

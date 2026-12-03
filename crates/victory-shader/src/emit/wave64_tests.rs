@@ -1376,3 +1376,40 @@ fn the_report_names_what_takes_the_console_wave_size() {
     assert!(reasons(&plain, false).is_empty());
     assert!(reasons(&plain, true).is_empty());
 }
+
+/// A group of two console waves (128 threads) with the whole 32 KiB of LDS and a
+/// `v_readfirstlane_b32` that is no waterfall lowers at a host of 32-lane waves without asking
+/// for a wave size: neither the first-lane read nor LDS in a group of several console waves
+/// takes the console's wave size here. (Kept so: taking `v_readfirstlane_b32` in every group
+/// over one thread as reading other lanes, as another line does, sent exactly this program
+/// into split LDS on 32-lane hosts.)
+#[test]
+fn multi_wave_readfirstlane_with_full_lds_keeps_the_hosts_wave_on_wave32() {
+    let body = [
+        0x4A02_0000, // v_add_nc_u32 v1, s0, v0
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz past the LDS pair
+        0xD834_0000,
+        0x0000_0202, // ds_write_b32 v2, v2
+        0xD8D8_0000,
+        0x0400_0002, // ds_read_b32 v4, v2
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7E08_0206, // v_mov_b32 v4, s6
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // buffer_store_dword v4, off, s[8:11], 0
+    ];
+    let mut native = native_of(&body, true, 128);
+    let StageIo::Cs(cs) = &mut native.io else { unreachable!() };
+    cs.rsrc2 |= 64 << 15; // 64 blocks of 512 bytes: 32 KiB
+    assert_eq!(cs.lds_bytes(), 32 * 1024);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_readfirstlane_b32"));
+    let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::new());
+    assert_eq!(wave, None, "no wave size asked of a 32-lane host");
+    assert!(!shader.dxil.is_empty());
+}

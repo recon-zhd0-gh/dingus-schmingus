@@ -1306,6 +1306,46 @@ fn framegen_reserve_of(budget: u64) -> u64 {
     (budget / 16).clamp(256 << 20, 512 << 20)
 }
 
+/// A system budget of the card's memory at or below this (bytes; cards of 8 GB or less) has
+/// [`small_card_headroom`] taken off it when no limit is given (`VICTORY_VRAM_BUDGET_MB`).
+/// Cards of 12 GB and more are never below it.
+const SMALL_CARD_BUDGET: u64 = 7500 << 20;
+
+/// [`small_card_headroom`] when not given, in MB.
+const DEFAULT_SMALL_CARD_HEADROOM_MB: u64 = 640;
+
+/// The least the headroom leaves of the budget (2 GiB), unless the system's budget is smaller.
+const MIN_PLANNED_BUDGET: u64 = 2048 << 20;
+
+/// What of the budget of a small card ([`SMALL_CARD_BUDGET`]) is left free, in bytes
+/// (`VICTORY_SMALL_CARD_HEADROOM_MB=<n>`, 640 when not given, 0: none, 2048 at most). DLSS, the
+/// driver and the swap chain make their memory outside the texture queue's and the buffers'
+/// plans; on an 8 GB card at 4K output this keeps the process's use of the card below the
+/// system's budget. (After TrustNo1/Darner `aa2bd4b`, GPL-3.0.)
+fn small_card_headroom() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SMALL_CARD_HEADROOM_MB)
+            .min(2048)
+    }) << 20
+}
+
+/// The budget planned with, before frame generation's share and DLSS's steps: a given `cap`
+/// wins; else a `system` budget of a small card ([`SMALL_CARD_BUDGET`]) is taken `headroom`
+/// lower, never under [`MIN_PLANNED_BUDGET`] (nor over `system`).
+fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
+    if let Some(cap) = cap {
+        return system.min(cap);
+    }
+    if system == 0 || system > SMALL_CARD_BUDGET || headroom == 0 {
+        return system;
+    }
+    system.saturating_sub(headroom).max(MIN_PLANNED_BUDGET).min(system)
+}
+
 /// Bytes taken off the budget of the card's memory since DLSS ran out of it ([`dlss_out_of_memory`]).
 static DLSS_SHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1854,6 +1894,32 @@ mod tests {
         }
         assert!(own[3] > 0, "nothing reserved of {} MB that could be", own[2] >> 20);
         assert!(own[3] <= own[2], "{} MB reserved of {} MB that could be", own[3] >> 20, own[2] >> 20);
+    }
+
+    /// Only cards of 8 GB or less plan below the system's budget; a given limit wins, a
+    /// headroom of 0 is none, and 2 GiB are always left.
+    #[test]
+    fn small_card_planned_budget_reserves_headroom_only_below_threshold() {
+        use super::{DEFAULT_SMALL_CARD_HEADROOM_MB, SMALL_CARD_BUDGET, planned_budget};
+        const MIB: u64 = 1 << 20;
+        let headroom = DEFAULT_SMALL_CARD_HEADROOM_MB * MIB;
+        assert_eq!(headroom, 640 * MIB);
+
+        // An 8 GB card at 4K (a budget of some 6,654 MB): planned 640 MB lower.
+        assert_eq!(planned_budget(6654 * MIB, None, headroom), 6014 * MIB);
+        // At the threshold yes; above it (12 GB and 16 GB cards) untouched.
+        assert_eq!(planned_budget(SMALL_CARD_BUDGET, None, headroom), 7500 * MIB - headroom);
+        assert_eq!(planned_budget(7501 * MIB, None, headroom), 7501 * MIB);
+        assert_eq!(planned_budget(11_000 * MIB, None, headroom), 11_000 * MIB);
+        assert_eq!(planned_budget(15_360 * MIB, None, headroom), 15_360 * MIB);
+        // A given limit wins over the headroom; 0 is none; the 2 GiB floor; no budget.
+        assert_eq!(planned_budget(6654 * MIB, Some(5120 * MIB), headroom), 5120 * MIB);
+        assert_eq!(planned_budget(6654 * MIB, Some(8192 * MIB), headroom), 6654 * MIB);
+        assert_eq!(planned_budget(15_360 * MIB, Some(8192 * MIB), headroom), 8192 * MIB);
+        assert_eq!(planned_budget(6654 * MIB, None, 0), 6654 * MIB);
+        assert_eq!(planned_budget(2300 * MIB, None, headroom), 2048 * MIB);
+        assert_eq!(planned_budget(1500 * MIB, None, headroom), 1500 * MIB);
+        assert_eq!(planned_budget(0, None, headroom), 0);
     }
 
     /// The retirement watermark reads `QUEUED` before `STARTED`: a submit
@@ -13721,8 +13787,20 @@ impl Host {
         self.sample_video_memory(None)
     }
 
+    /// [`Self::video_memory`] with the budget as the system gives it (no more than
+    /// `VICTORY_VRAM_BUDGET_MB`), before the small card's headroom, frame generation's share
+    /// and DLSS's steps are taken off: what the overlay shows.
+    pub(crate) fn system_video_memory(&self) -> Option<[u64; 4]> {
+        self.sample_both_video_memory(None).map(|(_, system)| system)
+    }
+
     /// Optionally logs the full DXGI sample alongside its budget and usage.
     pub(crate) fn sample_video_memory(&self, log_when: Option<&str>) -> Option<[u64; 4]> {
+        self.sample_both_video_memory(log_when).map(|(planned, _)| planned)
+    }
+
+    /// [`Self::sample_video_memory`] and [`Self::system_video_memory`] from one look.
+    fn sample_both_video_memory(&self, log_when: Option<&str>) -> Option<([u64; 4], [u64; 4])> {
         let [own, shared] = self.video_memory_info()?;
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
@@ -13748,11 +13826,26 @@ impl Host {
         if let Some(when) = log_when {
             Self::log_video_memory_groups(when, &own, &shared);
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it,
-        // frame generation's share is left free)
-        let budget = match vram_budget_cap() {
-            Some(cap) => own.Budget.min(cap),
-            None => own.Budget - framegen_reserve(own.Budget),
+        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it, a
+        // small card's headroom and then frame generation's share are left free)
+        let cap = vram_budget_cap();
+        let system = cap.map_or(own.Budget, |cap| own.Budget.min(cap));
+        let planned = planned_budget(own.Budget, cap, small_card_headroom());
+        let budget = match cap {
+            Some(_) => planned,
+            None => {
+                if planned < own.Budget {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::info!(
+                            "a card of 8 GB or less: {} MB of the system's {} MB budget are left free (VICTORY_SMALL_CARD_HEADROOM_MB=0: none; VICTORY_VRAM_BUDGET_MB sets the budget itself)",
+                            (own.Budget - planned) >> 20,
+                            own.Budget >> 20
+                        );
+                    });
+                }
+                planned - framegen_reserve(planned)
+            }
         };
         // (Lower by what DLSS's failures took off it, never under half.)
         let budget = budget.saturating_sub(DLSS_SHED.load(Ordering::Relaxed)).max(budget / 2);
@@ -13761,7 +13854,10 @@ impl Host {
         VIDEO_PEAK[1].fetch_min(own.Budget, Ordering::Relaxed);
         VIDEO_PEAK[2].fetch_max(shared.CurrentUsage, Ordering::Relaxed);
         VIDEO_PEAK[3].fetch_add(1, Ordering::Relaxed);
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some((
+            [budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage],
+            [system, own.CurrentUsage, shared.Budget, shared.CurrentUsage],
+        ))
     }
 
     /// One look at the card's memory of our own, at most every tenth of a
