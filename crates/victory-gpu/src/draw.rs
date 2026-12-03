@@ -546,9 +546,17 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// The recording (`HostList::use_id`) `window` belongs to.
+    window_list_id: u64,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The recording (`HostList::use_id`) `batch` belongs to.
+    batch_list_id: u64,
+    /// The recording (`HostList::use_id`) and strides table [`State::heap_buffers`]
+    /// last made ready: the draws after it ask nothing of the list. (Atomics
+    /// for `&self`; the state is one thread's at a time.)
+    heap_buffers_done: [AtomicU64; 2],
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2980,6 +2988,14 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        // Made ready for this recording and table by the draw before: the
+        // list's own record of it is not asked again (a lock every draw).
+        let use_id = list.use_id();
+        let [done_id, done_gpu] = &self.heap_buffers_done;
+        if done_id.swap(use_id, Ordering::Relaxed) == use_id && done_gpu.swap(gpu, Ordering::Relaxed) == gpu {
+            return Some(gpu);
+        }
+        done_gpu.store(gpu, Ordering::Relaxed);
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -6229,10 +6245,11 @@ impl State {
         kind: u32,
     ) -> Option<(ID3D12Resource, u64, u32, bool)> {
         const SLOT: u32 = crate::indirect::batch::SLOT;
-        const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
+        let use_id = list.use_id();
+        if self.batch_list_id != use_id {
+            self.batch_list_id = use_id;
             self.batch = None;
         }
         // A draw after dispatches waits for them.
@@ -6361,7 +6378,6 @@ impl State {
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
-        const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
             && kind != DISPATCH
@@ -6370,8 +6386,12 @@ impl State {
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
+        let use_id = list.use_id();
+        if !windowed || self.window_list_id != use_id {
             self.window = None;
+            if windowed {
+                self.window_list_id = use_id;
+            }
         }
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
         let hit = self

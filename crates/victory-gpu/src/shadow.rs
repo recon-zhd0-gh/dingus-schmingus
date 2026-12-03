@@ -1884,6 +1884,15 @@ fn outside_sorted_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mu
     }
 }
 
+/// Adds `run` to `runs`, which it follows: joined to the last where it
+/// begins at that one's end.
+fn join_run(runs: &mut Vec<(usize, usize)>, run: (usize, usize)) {
+    match runs.last_mut() {
+        Some((_, end)) if *end == run.0 => *end = run.1,
+        _ => runs.push(run),
+    }
+}
+
 fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item = (usize, usize)>) {
     for (from, to) in runs {
         if from >= to {
@@ -1898,7 +1907,17 @@ fn push_dirty_runs(dirty: &mut Vec<(usize, usize)>, runs: impl IntoIterator<Item
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, joined, merge_piece, outside, outside_sorted_into, push_dirty_runs};
+    use super::{Flights, changed_runs, join_run, joined, merge_piece, outside, outside_sorted_into, push_dirty_runs};
+
+    /// Pages that meet are one run, pages apart stay apart.
+    #[test]
+    fn pages_that_meet_are_joined_into_one_run() {
+        let mut runs = Vec::new();
+        for page in [(0, 4096), (4096, 8192), (12_288, 16_384), (16_384, 20_000), (24_576, 28_672)] {
+            join_run(&mut runs, page);
+        }
+        assert_eq!(runs, vec![(0, 8192), (12_288, 20_000), (24_576, 28_672)]);
+    }
 
     #[test]
     fn outside_sorted_into_matches_outside() {
@@ -2657,6 +2676,29 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// Whether this thread runs work of a [`wide_each`]: [`Shadow::take_all`]
+    /// there takes its runs itself, where spreading them again would only
+    /// queue jobs for the threads already busy with the outer work.
+    static IN_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`IN_WIDE`] set for as long as it lives, and as it was after (on unwind
+/// too).
+struct WideScope(bool);
+
+impl WideScope {
+    fn enter() -> Self {
+        WideScope(IN_WIDE.replace(true))
+    }
+}
+
+impl Drop for WideScope {
+    fn drop(&mut self) {
+        IN_WIDE.set(self.0);
+    }
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
@@ -2668,6 +2710,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
+                let _in_wide = WideScope::enter();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -2936,6 +2979,40 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Work of a `wide_each` knows it is (`IN_WIDE`), on whichever thread
+    /// runs it, and no thread keeps the mark after: not the calling one, which
+    /// takes its share, nor one whose work panicked.
+    #[test]
+    fn work_of_wide_each_knows_it_and_only_while_it_runs() {
+        assert!(!super::IN_WIDE.get());
+        let outside = Arc::new(AtomicUsize::new(0));
+        let seen = outside.clone();
+        super::wide_each(64, move |_| {
+            if !super::IN_WIDE.get() {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(outside.load(Ordering::Relaxed), 0, "work ran without the mark");
+        assert!(!super::IN_WIDE.get(), "the calling thread kept the mark");
+        // Restored on unwind too.
+        let unwound = std::panic::catch_unwind(|| {
+            let _scope = super::WideScope::enter();
+            assert!(super::IN_WIDE.get());
+            panic!("inside");
+        });
+        assert!(unwound.is_err());
+        assert!(!super::IN_WIDE.get(), "the mark outlived an unwind");
+        // Nested scopes give back what was before them.
+        {
+            let _outer = super::WideScope::enter();
+            {
+                let _inner = super::WideScope::enter();
+            }
+            assert!(super::IN_WIDE.get(), "an inner scope cleared the outer one's mark");
+        }
+        assert!(!super::IN_WIDE.get());
+    }
 
     /// Waits awake `us` microseconds.
     fn busy(us: u64) {
@@ -6257,7 +6334,8 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        // (Already on a thread of a `wide_each`: no fan-out from inside it.)
+        if bytes < LONG || !crate::watch::light() || IN_WIDE.get() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -6340,6 +6418,9 @@ impl Shadow {
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // The pages that differ, joined where they meet: the card's
+                // side learns them under one lock, not one a page.
+                let mut dirty: Vec<(usize, usize)> = Vec::new();
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -6353,11 +6434,14 @@ impl Shadow {
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        join_run(&mut dirty, (at - start, next - start));
                     }
                     at = next;
                 }
+                for &(a, b) in &dirty {
+                    self.changed(a, b);
+                }
+                self.card_changed_runs(dirty.into_iter());
             }
         });
         to - from
