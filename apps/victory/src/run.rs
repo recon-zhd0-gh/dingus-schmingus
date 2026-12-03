@@ -42,6 +42,10 @@ const RECOMMENDED_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_PRESENT_RELEASE", "2"),
     // Non-blocking texture & residency pipeline.
     ("VICTORY_TEXTURE_POOL", "1"),
+    ("VICTORY_TEXTURE_BLOCK_MB", "16"),
+    ("VICTORY_POOL_PACK", "1"),
+    ("VICTORY_RELEASE_STALE_SLOTS", "1"),
+    ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "0"),
@@ -68,6 +72,11 @@ const RECOMMENDED_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
     ("VICTORY_HELPER_PRIORITY", "1"),
+    ("VICTORY_TITLE_PRIORITY_MAX", "0"),
+    ("VICTORY_JOURNAL_SHORT", "1"),
+    ("VICTORY_INDIRECT_MERGE", "1"),
+    ("VICTORY_TABLE_DEDUPE", "1"),
+    ("VICTORY_LOOSE_READ", "1"),
     // Rendering, shader/PSO responsiveness, and display.
     ("VICTORY_EARLY_DEPTH", "1"),
     ("VICTORY_PIPELINE_BOOK", "1"),

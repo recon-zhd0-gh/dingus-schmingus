@@ -425,11 +425,41 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off when env unset): holds every
+/// non-time-critical title thread at `n` at most for the whole run while
+/// preserving time-critical audio threads.
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(
+                n,
+                "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept"
+            );
+        }
+        max
+    })
+}
+
+/// `given` held at `max` at most, keeping "time critical" (audio) untouched ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let base = if as_set { priority } else { title_priority(priority) };
+    let priority = held_at(base, priority_max());
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -827,5 +857,14 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn held_at_caps_non_time_critical_priorities() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        let cap = |m| asks.map(|a| held_at(a, m));
+        assert_eq!(cap(None), [-15, -2, -1, 0, 1, 2, 15]);
+        assert_eq!(cap(Some(0)), [-15, -2, -1, 0, 0, 0, 15]);
+        assert_eq!(cap(Some(-1)), [-15, -2, -1, -1, -1, -1, 15]);
     }
 }

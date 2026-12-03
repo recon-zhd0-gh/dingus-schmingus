@@ -6,6 +6,10 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+/// The card's share of the PC's memory (DXGI's non-local budget, which Windows
+/// caps at half the RAM) is nearly used up.
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -461,6 +465,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    refresh_shared();
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -530,7 +535,49 @@ pub(crate) fn headroom() -> Option<u64> {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
+}
+
+/// Whether the shared memory's use asks for pressure, and for the critical
+/// level, from its use and budget (`was`: pressure was on). On at 85 % of the
+/// budget, off again under 75 %; critical from 95 %.
+fn shared_levels(was: bool, usage: u64, budget: u64) -> (bool, bool) {
+    if budget == 0 {
+        return (false, false);
+    }
+    let percent = u128::from(usage) * 100 / u128::from(budget);
+    let pressure = if was { percent >= 75 } else { percent >= 85 };
+    (pressure, percent >= 95)
+}
+
+/// Samples the shared memory's use (once a second, by [`refresh`]).
+/// `VICTORY_SHARED_PRESSURE=0`: not looked at, as before.
+fn refresh_shared() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_PRESSURE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let Some([_, [budget, usage, ..]]) = crate::host::host().and_then(|h| h.video_memory_groups()) else {
+        return;
+    };
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let (pressure, critical) = shared_levels(was, usage, budget);
+    SHARED_CRITICAL.store(critical, Ordering::Relaxed);
+    if pressure != was {
+        SHARED_PRESSURED.store(pressure, Ordering::Relaxed);
+        if pressure {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                shared_used_mib = usage >> 20,
+                shared_budget_mib = budget >> 20,
+                buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+                texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                "the card's share of the PC's memory is nearly used: limiting texture prefetch and idle upload storage (VICTORY_SHARED_PRESSURE=0: off)"
+            );
+        } else {
+            tracing::info!(shared_used_mib = usage >> 20, shared_budget_mib = budget >> 20, "shared memory pressure cleared");
+        }
+    }
 }
 
 /// True when commit is close to running out: 4 GiB or less of it left, or
@@ -545,7 +592,9 @@ pub(crate) fn commit_close() -> bool {
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -634,6 +683,17 @@ mod tests {
         assert_eq!(commit_left(GIB, 0), GIB);
         assert_eq!(commit_left(511 * MIB, 20 * GIB), 511 * MIB);
         assert_eq!(commit_left(u64::MAX, GIB), u64::MAX);
+    }
+
+    #[test]
+    fn shared_memory_pressure_has_a_gap_and_a_critical_level() {
+        let budget = 12 * GIB;
+        assert_eq!(shared_levels(false, budget / 100 * 80, budget), (false, false));
+        assert_eq!(shared_levels(false, budget / 100 * 86, budget), (true, false));
+        assert_eq!(shared_levels(true, budget / 100 * 80, budget), (true, false));
+        assert_eq!(shared_levels(true, budget / 100 * 70, budget), (false, false));
+        assert_eq!(shared_levels(false, budget / 100 * 96, budget), (true, true));
+        assert_eq!(shared_levels(false, 5, 0), (false, false));
     }
 
     #[test]

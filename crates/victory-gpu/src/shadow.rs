@@ -1145,7 +1145,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// memory's). Returns the bytes compared.
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
@@ -1222,7 +1222,7 @@ pub(crate) fn watched_lengths() -> Vec<String> {
         return Vec::new();
     }
     static SEEN: Mutex<Option<std::collections::HashMap<u64, (Vec<u8>, Vec<u8>)>>> = Mutex::new(None);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     // (A tiled window has no one mapping; its first 128 bytes lie in its
     // first page, read through it below.)
@@ -7474,18 +7474,102 @@ mod land_tests {
     }
 }
 
+/// Upper sizes of [`Buffers::tiers`] before the unbounded overflow tier.
+const TIERS: [u64; 4] = [4 << 10, 64 << 10, 1 << 20, 16 << 20];
+
+fn tier(len: u64) -> usize {
+    TIERS.iter().position(|&most| len <= most).unwrap_or(TIERS.len())
+}
+
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+}
+
+struct Buffers {
+    map: BTreeMap<(u64, usize), Entry>,
+    sizes: BTreeMap<u64, usize>,
+    tiers: [BTreeMap<(u64, usize), u64>; TIERS.len() + 1],
+}
+
+impl Buffers {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            sizes: BTreeMap::new(),
+            tiers: [const { BTreeMap::new() }; TIERS.len() + 1],
+        }
+    }
+
+    fn decrement_size(&mut self, len: u64) {
+        if let Some(count) = self.sizes.get_mut(&len) {
+            if *count <= 1 {
+                self.sizes.remove(&len);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Finds the innermost buffer holding `[address, end)` tier by tier.
+    fn find(&self, address: u64, end: u64) -> Option<(u64, usize)> {
+        let mut best: Option<(u64, usize)> = None;
+        for (i, tier) in self.tiers.iter().enumerate() {
+            if tier.is_empty() {
+                continue;
+            }
+            let low = if i == 0 { 0 } else { TIERS[i - 1] + 1 };
+            let high = TIERS.get(i).copied().unwrap_or(u64::MAX);
+            let Some(most) = self.sizes.range(low..=high).next_back().map(|(&len, _)| len) else {
+                continue;
+            };
+            let lowest = end.saturating_sub(most);
+            if lowest > address {
+                continue;
+            }
+            let found = tier
+                .range((lowest, 0)..=(address, usize::MAX))
+                .rev()
+                .find(|(_, e)| **e >= end)
+                .map(|(k, _)| *k);
+            best = best.max(found);
+        }
+        best
+    }
+
+    fn insert(&mut self, resource: usize, start: u64, len: u64) {
+        for tier_map in &mut self.tiers {
+            tier_map.remove(&(start, resource));
+        }
+        self.tiers[tier(len)].insert((start, resource), start + len);
+        if let Some(prev) = self.map.insert(
+            (start, resource),
+            Entry {
+                end: start + len,
+                shadow: None,
+            },
+        ) {
+            self.decrement_size(prev.end - start);
+        }
+        *self.sizes.entry(len).or_insert(0) += 1;
+    }
+
+    fn remove(&mut self, resource: usize, start: u64) -> Option<Entry> {
+        let removed = self.map.remove(&(start, resource))?;
+        let len = removed.end - start;
+        self.tiers[tier(len)].remove(&(start, resource));
+        self.decrement_size(len);
+        Some(removed)
+    }
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
 ///
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+static BUFFERS: std::sync::RwLock<Buffers> = std::sync::RwLock::new(Buffers::new());
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -7545,36 +7629,28 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    buffers().insert(resource, start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    buffers().remove(resource, start);
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let map = buffers_read();
+    let key = map.find(address, address.checked_add(1)?)?;
+    let entry = map.map.get(&key)?;
+    Some((key.0, entry.end - key.0))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -7596,7 +7672,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (_, entry) in map.map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
@@ -7613,7 +7689,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
-    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
+    let mut spans: Vec<(u64, u64, bool)> = buffers_read().map.iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
@@ -7717,14 +7793,16 @@ pub fn card_may_have_written(address: u64, len: u64) -> bool {
     if peek(address, 1).is_some() || peek(end - 1, 1).is_some() {
         return true;
     }
-    buffers_read().range((address, 0)..(end, 0)).any(|(_, e)| e.shadow.is_some())
+    buffers_read().map.range((address, 0)..(end, 0)).any(|(_, e)| e.shadow.is_some())
         || LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((address, 0)..(end, 0)).next().is_some()
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    let key = map.find(address, end)?;
+    map.map.get(&key).and_then(|e| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -7735,9 +7813,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match map.find(address, end).and_then(|key| map.map.get(&key)) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -7752,17 +7830,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
+    let Some(key) = map.find(address, end) else {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
-    let entry = map.get_mut(&key)?;
+    let entry = map.map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
@@ -7995,15 +8067,17 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    let key = map.find(address, end)?;
+    let entry = map.map.get(&key)?;
+    Some((key.0, entry.end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
 /// + len)`, all of it or in part.
 pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
     let map = buffers_read();
-    map.range((address.saturating_sub(most), 0)..(address + len, 0))
+    map.map
+        .range((address.saturating_sub(most), 0)..(address + len, 0))
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
@@ -9308,12 +9382,26 @@ mod exact_tests {
         assert_eq!(store.snapshot().0, 8);
         assert_eq!(store.stats[1].load(Ordering::Relaxed) + store.stats[2].load(Ordering::Relaxed), 8);
     }
+
+    #[test]
+    fn tiered_buffers_find_innermost_across_tiers() {
+        let mut b = super::Buffers::new();
+        b.insert(1, 0x1000_0000, 32 << 20); // overflow tier
+        b.insert(2, 0x1001_0000, 32 << 10); // 64K tier
+        b.insert(3, 0x1001_2000, 1024);     // 4K tier
+        assert_eq!(b.find(0x1001_2100, 0x1001_2200), Some((0x1001_2000, 3)));
+        assert_eq!(b.find(0x1001_5000, 0x1001_6000), Some((0x1001_0000, 2)));
+        assert_eq!(b.find(0x1100_0000, 0x1100_1000), Some((0x1000_0000, 1)));
+        b.remove(3, 0x1001_2000);
+        assert_eq!(b.find(0x1001_2100, 0x1001_2200), Some((0x1001_0000, 2)));
+    }
 }
 
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
     let mut all: Vec<(u64, u64, u64)> = buffers()
+        .map
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
