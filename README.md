@@ -299,6 +299,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_TEXTURES_BACK` | on (in the code) | textures made in the PC's memory are made in the card's again once it has room (`0`: they stay) |
 | `VICTORY_ALLOCATOR` | mimalloc (in the code) | the allocator of the layer's own code (`system`: the Windows heap, as before); the program's and the driver's memory are not touched |
 | `VICTORY_ROOM_REAL` | on (in the code) | no room for new textures while the card's memory in use is within 256 MB of its budget, whatever lies free inside texture blocks (`0`: as before) |
+| `VICTORY_SHARED_PRESSURE` | on (in the code) | the card's share of the PC's memory (Task Manager's "Shared GPU memory", half the RAM) is watched: memory pressure from 85 % of it (off under 75 %), critical from 95 %, so spares, staging and texture prefetch shrink before every shared buffer is refused (#156, #206); `0`: not watched, as before |
 | `VICTORY_DSP_CONVOLVE`, `VICTORY_DSP_GAIN` | on, `2` | the audio DSP's mono convolutions (positional sound sources, reverb); `0` turns them off, the gain sets their level |
 | `VICTORY_SPLIT_SUBMIT` | off | `N`: a submission goes to the card as one call per N runs instead of one call; against device losses near a full card on AMD RDNA2 (PR #30, by Ingenioeren, after Belobug) |
 | `VICTORY_RESIDENCY_LIMITED` | RAM test | `1`: the memory budgets of a PC with 32 GB or less, whatever the RAM (`0`: never); against device losses as the world streams in on AMD RDNA2 (PR #31, by Ingenioeren, after Belobug) |
