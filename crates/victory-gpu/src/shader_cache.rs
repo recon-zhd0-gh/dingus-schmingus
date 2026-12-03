@@ -238,13 +238,18 @@ struct Translate<F> {
     ran: AtomicBool,
 }
 
+/// The version of the cache's entries ([`Converter::version`]). The build fingerprint in the
+/// input does most of the versioning; this is raised when the translator's output or the key's
+/// meaning changes in a way the fingerprint may not tell, so that entries of earlier builds
+/// (version 1) are never served again.
+pub(crate) const SHADER_CACHE_VERSION: u32 = 2;
+
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        SHADER_CACHE_VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -543,5 +548,16 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn shader_cache_version_auto_invalidates_v1_entries() {
+        const { assert!(SHADER_CACHE_VERSION >= 2) };
+        let t = Translate {
+            translate: |_: &[u8]| Ok(shader()),
+            ran: AtomicBool::new(false),
+        };
+        assert_eq!(t.version(), SHADER_CACHE_VERSION);
+        assert_ne!(t.version(), 1);
     }
 }

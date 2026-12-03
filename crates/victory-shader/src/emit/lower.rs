@@ -653,6 +653,29 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// back to it) is in its own region: a lane that left the loop does not run it again. (Not yet
 /// for the other programs: their translations stay as they were.)
 fn lane_regions_of(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+    let succ = exit_successors(st)?;
+    let n = succ.len();
+    let pdom = PostDom::new(&succ);
+    let mut walker = RegionWalker::new(&succ, &pdom);
+    let mut regions = Vec::new();
+    for (d, e) in st.exits.iter().enumerate() {
+        let LaneExit::Branch { when, .. } = *e else { continue };
+        // (a branch each host wave takes for itself separates the halves of a console wave)
+        if st.wide.contains(&d) && !st.host_wide.contains(&d) && !group
+            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
+        {
+            continue; // a wave-wide or uniform branch: all lanes go the same way
+        }
+        // blocks reachable from the lane branch that do not post-dominate it
+        let mut region = vec![false; n];
+        walker.visit(d, loops, |b| region[b] = true);
+        regions.push((d, region));
+    }
+    Some(regions)
+}
+
+/// Each block's successors by its lane exit ([`Structured::exits`]). None with an indirect exit.
+fn exit_successors(st: &Structured) -> Option<Vec<Vec<usize>>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -666,52 +689,177 @@ fn lane_regions_of(st: &Structured, group: bool, loops: bool) -> Option<Vec<(usi
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
+    Some(succ)
+}
+
+/// The post-dominator tree of [`exit_successors`] (a virtual exit after every End), from the
+/// immediate post-dominators found by Cooper, Harvey and Kennedy's iteration, with each
+/// subtree's span of a walk over it, so that whether one block post-dominates another is two
+/// comparisons. The bitsets before took O(N² · N/64) and hung the translation of large
+/// compute and post-process programs.
+struct PostDom {
+    n: usize,
+    /// Where the walk over the tree enters each node (`u32::MAX`: no path to an exit).
+    tin: Vec<u32>,
+    /// The last entry inside each node's subtree.
+    tout: Vec<u32>,
+}
+
+impl PostDom {
+    fn new(succ: &[Vec<usize>]) -> Self {
+        let n = succ.len();
+        let root = n;
+        // The reverse graph, the virtual exit leading to every End.
+        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, edges) in succ.iter().enumerate() {
+            if edges.is_empty() {
+                rev[root].push(b);
+            } else {
+                for &t in edges {
+                    rev[t].push(b);
                 }
             }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
+        }
+
+        // Postorder of the reverse graph from the virtual exit (no recursion).
+        let mut seen = vec![false; n + 1];
+        let mut postorder = Vec::with_capacity(n + 1);
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        seen[root] = true;
+        while let Some((v, next)) = stack.last_mut() {
+            let v = *v;
+            if *next < rev[v].len() {
+                let c = rev[v][*next];
+                *next += 1;
+                if !seen[c] {
+                    seen[c] = true;
+                    stack.push((c, 0));
+                }
+            } else {
+                postorder.push(v);
+                stack.pop();
             }
         }
-    }
-    let mut regions = Vec::new();
-    for (d, e) in st.exits.iter().enumerate() {
-        let LaneExit::Branch { when, .. } = *e else { continue };
-        // (a branch each host wave takes for itself separates the halves of a console wave)
-        if st.wide.contains(&d) && !st.host_wide.contains(&d) && !group
-            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
-        {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
+        let mut post_num = vec![usize::MAX; n + 1];
+        for (i, &v) in postorder.iter().enumerate() {
+            post_num[v] = i;
         }
-        // blocks reachable from the lane branch that do not post-dominate it
-        let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
+
+        // Immediate post-dominators (the virtual exit is last in postorder, highest).
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[root] = root;
+        let intersect = |ipdom: &[usize], mut a: usize, mut b: usize| -> usize {
+            while a != b {
+                while post_num[a] < post_num[b] {
+                    a = ipdom[a];
+                }
+                while post_num[b] < post_num[a] {
+                    b = ipdom[b];
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in postorder[..postorder.len() - 1].iter().rev() {
+                let new = if succ[b].is_empty() {
+                    root
+                } else {
+                    let mut chosen = usize::MAX;
+                    for &s in &succ[b] {
+                        if ipdom[s] != usize::MAX {
+                            chosen = if chosen == usize::MAX { s } else { intersect(&ipdom, s, chosen) };
+                        }
+                    }
+                    chosen
+                };
+                if new != usize::MAX && ipdom[b] != new {
+                    ipdom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+
+        // The tree, and where a walk over it enters and leaves each node.
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, &p) in ipdom.iter().enumerate().take(n) {
+            if p != usize::MAX {
+                children[p].push(b);
+            }
+        }
+        let mut tin = vec![u32::MAX; n + 1];
+        let mut tout = vec![0u32; n + 1];
+        let mut timer = 0u32;
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        tin[root] = 0;
+        while let Some((v, next)) = stack.last_mut() {
+            let v = *v;
+            if *next < children[v].len() {
+                let c = children[v][*next];
+                *next += 1;
+                timer += 1;
+                tin[c] = timer;
+                stack.push((c, 0));
+            } else {
+                tout[v] = timer;
+                stack.pop();
+            }
+        }
+        Self { n, tin, tout }
+    }
+
+    /// Whether `cand` post-dominates `node`. As with the bitsets before, every block
+    /// post-dominates one with no path to an exit.
+    fn post_dominates(&self, cand: usize, node: usize) -> bool {
+        debug_assert!(cand < self.n && node < self.n);
+        if self.tin[node] == u32::MAX {
+            return true;
+        }
+        if self.tin[cand] == u32::MAX {
+            return false;
+        }
+        self.tin[cand] <= self.tin[node] && self.tout[node] <= self.tout[cand]
+    }
+}
+
+/// Walks the region of one lane branch after another ([`lane_regions_of`]) with one stack and
+/// one list of marks (a new stamp for each), not new ones for every branch.
+struct RegionWalker<'a> {
+    succ: &'a [Vec<usize>],
+    pdom: &'a PostDom,
+    seen: Vec<u32>,
+    stamp: u32,
+    stack: Vec<usize>,
+}
+
+impl<'a> RegionWalker<'a> {
+    fn new(succ: &'a [Vec<usize>], pdom: &'a PostDom) -> Self {
+        Self {
+            seen: vec![0; succ.len()],
+            succ,
+            pdom,
+            stamp: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    /// Calls `f` once for every block reachable from `d` that does not post-dominate it
+    /// (with `loops`, `d` itself when the code leads back to it).
+    fn visit(&mut self, d: usize, loops: bool, mut f: impl FnMut(usize)) {
+        self.stamp += 1;
+        let stamp = self.stamp;
+        self.stack.clear();
+        self.stack.extend(self.succ[d].iter().copied());
+        while let Some(b) = self.stack.pop() {
+            if self.seen[b] == stamp || self.pdom.post_dominates(b, d) && !(loops && b == d) {
                 continue;
             }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
+            self.seen[b] = stamp;
+            f(b);
+            self.stack.extend(self.succ[b].iter().copied());
         }
-        regions.push((d, seen));
     }
-    Some(regions)
 }
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
@@ -15082,6 +15230,158 @@ mod tests {
             }
             Err(e) => panic!("{e}"),
         }
+    }
+
+    /// The post-dominators as the bitsets before found them: every block post-dominates one
+    /// with no path to an exit.
+    fn reference_post_dominators(succ: &[Vec<usize>]) -> Vec<Vec<bool>> {
+        let n = succ.len();
+        let mut pdom: Vec<Vec<bool>> = (0..n)
+            .map(|b| if succ[b].is_empty() { (0..n).map(|c| c == b).collect() } else { vec![true; n] })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..n).rev() {
+                if succ[b].is_empty() {
+                    continue;
+                }
+                let mut v = vec![true; n];
+                for &t in &succ[b] {
+                    for (c, x) in v.iter_mut().enumerate() {
+                        *x &= pdom[t][c];
+                    }
+                }
+                v[b] = true;
+                if v != pdom[b] {
+                    pdom[b] = v;
+                    changed = true;
+                }
+            }
+        }
+        pdom
+    }
+
+    /// A lane branch's region as the walk before found it, a new list per branch.
+    fn reference_region(succ: &[Vec<usize>], pdom: &[Vec<bool>], d: usize, loops: bool) -> Vec<bool> {
+        let mut seen = vec![false; succ.len()];
+        let mut stack: Vec<usize> = succ[d].clone();
+        while let Some(b) = stack.pop() {
+            if seen[b] || pdom[d][b] && !(loops && b == d) {
+                continue;
+            }
+            seen[b] = true;
+            stack.extend(succ[b].iter().copied());
+        }
+        seen
+    }
+
+    fn cfgs() -> Vec<Vec<Vec<usize>>> {
+        vec![
+            // one block, its own exit
+            vec![vec![]],
+            // a diamond with an early exit
+            vec![vec![1, 2], vec![3], vec![], vec![]],
+            // a loop with a break and its back edge, and a loop that never ends (4, 5)
+            vec![vec![1, 4], vec![2, 3], vec![1, 3], vec![], vec![5], vec![4]],
+            // several exits, post-dominators merging
+            vec![vec![1, 2], vec![3, 4], vec![4, 5], vec![6], vec![6], vec![], vec![]],
+            // nested loops closing on one header, a branch leaving both
+            vec![vec![1], vec![2, 5], vec![3, 1], vec![1, 4], vec![5], vec![]],
+            // a self loop
+            vec![vec![0, 1], vec![]],
+        ]
+    }
+
+    /// The post-dominator tree answers as the bitsets did, dead-end loops included.
+    #[test]
+    fn post_dom_matches_reference_bitset_across_cfgs() {
+        for succ in cfgs() {
+            let pdom = super::PostDom::new(&succ);
+            let expected = reference_post_dominators(&succ);
+            for (node, row) in expected.iter().enumerate() {
+                for (cand, &want) in row.iter().enumerate() {
+                    assert_eq!(pdom.post_dominates(cand, node), want, "cand={cand}, node={node}, succ={succ:?}");
+                }
+            }
+        }
+    }
+
+    /// One walker over every branch, loops in their own region or not, finds the regions the
+    /// walk with a new list per branch found.
+    #[test]
+    fn region_walker_matches_reference_regions() {
+        for succ in cfgs() {
+            let reference = reference_post_dominators(&succ);
+            let pdom = super::PostDom::new(&succ);
+            let mut walker = super::RegionWalker::new(&succ, &pdom);
+            for loops in [false, true] {
+                for d in 0..succ.len() {
+                    let mut region = vec![false; succ.len()];
+                    walker.visit(d, loops, |b| region[b] = true);
+                    assert_eq!(region, reference_region(&succ, &reference, d, loops), "d={d}, loops={loops}, succ={succ:?}");
+                }
+            }
+        }
+    }
+
+    /// [`super::lane_regions_of`] on a real program: the regions of before with console waves
+    /// meeting on their own or not, with the group or not, and with its branch taken wave-wide
+    /// by the console wave or by each host wave ([`structure::Structured::host_wide`]).
+    #[test]
+    fn lane_regions_match_reference_with_pair_meetings_and_host_wide() {
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0004, // s_cbranch_execz past the LDS pair
+            0x36 << 26 | 0x0D << 18, // ds_write_b32
+            1 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32
+            2 << 24 | 1,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let branch = p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == "s_cbranch_execz")).unwrap();
+        let reference = |st: &structure::Structured, group: bool, loops: bool| {
+            let succ = super::exit_successors(st).unwrap();
+            let pdom = reference_post_dominators(&succ);
+            let mut out = Vec::new();
+            for (d, e) in st.exits.iter().enumerate() {
+                let super::LaneExit::Branch { when, .. } = *e else { continue };
+                if st.wide.contains(&d) && !st.host_wide.contains(&d) && !group
+                    || st.bools.support(when).iter().all(|a| matches!(a, super::Atom::Uniform(_)))
+                {
+                    continue;
+                }
+                out.push((d, reference_region(&succ, &pdom, d, loops)));
+            }
+            out
+        };
+        let plain = structure::structure(&p).unwrap();
+        let mut wide = structure::structure_wide(&p, &std::collections::HashSet::from([branch])).unwrap();
+        let mut seen_lane_branch = false;
+        for host_wide in [false, true] {
+            if host_wide {
+                wide.host_wide.insert(branch);
+            }
+            for st in [&plain, &wide] {
+                for group in [false, true] {
+                    let off = super::lane_regions_of(st, group, false).unwrap();
+                    assert_eq!(off, reference(st, group, false), "group={group}, host_wide={host_wide}");
+                    let on = super::with_pair_meetings(|| super::lane_regions_of(st, group, super::PAIR_MEETINGS.get()).unwrap());
+                    assert_eq!(on, reference(st, group, true), "group={group}, host_wide={host_wide}");
+                    seen_lane_branch |= off.iter().any(|(d, _)| *d == branch);
+                }
+            }
+            // A branch the console wave takes together is no lane branch of the wave unless
+            // each host wave takes it for itself.
+            let of_wave = super::lane_regions_of(&wide, false, false).unwrap();
+            assert_eq!(of_wave.iter().any(|(d, _)| *d == branch), host_wide);
+        }
+        assert!(seen_lane_branch, "the branch has a region");
     }
 
     #[test]

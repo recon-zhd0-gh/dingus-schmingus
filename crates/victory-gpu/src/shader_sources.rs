@@ -19,6 +19,14 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// Bit-level NaN/Inf-safe saturate: NaN -> 0.0 (never a white block or frame),
+// +Inf -> 1.0 through saturate.
+float clean1(float x) {
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 0.0 : saturate(x);
+}
+float3 clean(float3 x) {
+    return float3(clean1(x.r), clean1(x.g), clean1(x.b));
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float2 uv = v.uv;
@@ -31,7 +39,10 @@ float4 ps(V v) : SV_Target {
     // (Blended over itself the picture came out rgb * (2 - alpha): up to
     // twice as bright where the title leaves its alpha below one.)
     float4 o = single != 0 ? float4(0, 0, 0, 0) : over.SampleLevel(smooth_, uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    // (Each plane made clean before the blend: a +Inf scene behind an opaque
+    // overlay came out +Inf * 0 = NaN, and a NaN in the overlay took the scene
+    // with it.)
+    return float4(clean(clean(o.rgb) + clean(s.rgb) * (1 - clean1(o.a))), 1);
 }
 "#;
 
