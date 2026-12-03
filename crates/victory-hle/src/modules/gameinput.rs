@@ -1563,6 +1563,11 @@ mod host {
                 down.push(vk);
             }
         }
+        // Automated benchmark mode advances past start/menu screens on its own
+        // (drives both keyboard Enter and gamepad slot 0 A via FALLBACK_BUTTONS).
+        if victory_core::bench::presses_enter() && !down.contains(&0x0D) {
+            down.push(0x0D);
+        }
         down
     }
 

@@ -19,7 +19,10 @@
 mod ahead;
 #[cfg(windows)]
 mod pooled;
+#[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
