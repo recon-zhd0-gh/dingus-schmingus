@@ -332,10 +332,19 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// `VICTORY_AMBIENT_CLEAN=1`: near-surface probe fix and clamps on lamps,
+/// cells and air so stale probe tiles on faces and hair give way to the
+/// estimate.
+fn clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1"))
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let is_clean = clean();
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&crate::shader_sources::ambient_source(part), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&crate::shader_sources::ambient_source(part, is_clean), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -981,5 +990,13 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("AIR", s!("clear_air")),
+            ("RAISE", s!("raise")),
+        ] {
+            crate::host::compile(&crate::shader_sources::ambient_source(part, true), entry, s!("cs_5_1")).expect(part);
+        }
     }
 }

@@ -712,11 +712,40 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// [`does_and_fills`]'s lists. Their memory goes back to the thread when they
+/// are dropped and is used again by the next submission: a submission has tens
+/// of thousands of steps, and lists that large come from the system and go
+/// back to it, each growth and release waiting for the process's address-space
+/// lock (which the title's page mapping waits for too).
+struct Lists {
+    does: Vec<Does>,
+    steps: Vec<(usize, usize)>,
+    dests: Vec<Option<FillTo>>,
+}
+
+thread_local! {
+    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+impl Drop for Lists {
+    fn drop(&mut self) {
+        let (mut does, mut steps, mut dests) = (
+            std::mem::take(&mut self.does),
+            std::mem::take(&mut self.steps),
+            std::mem::take(&mut self.dests),
+        );
+        does.clear();
+        steps.clear();
+        dests.clear();
+        KEPT_LISTS.set((does, steps, dests));
+    }
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let (does, steps, _) = does_and_fills(written, runs, false);
-    (does, steps)
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
+    does_and_fills(written, runs, false)
 }
 
 /// [`does_of`], and with `fills` where each fill goes ([`FillTo`], `None` for
@@ -727,12 +756,11 @@ fn does_and_fills(
     written: &[(usize, usize)],
     runs: &[&HostList],
     fills: bool,
-) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
-    let mut does = Vec::new();
-    let mut dests = Vec::new();
-    // Which step each is. One list's lock at a time: a submission may
-    // name a list twice.
-    let mut steps = Vec::new();
+) -> Lists {
+    let (mut does, mut steps, mut dests) = KEPT_LISTS.take();
+    does.clear();
+    steps.clear();
+    dests.clear();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
@@ -780,7 +808,7 @@ fn does_and_fills(
             }
         }
     }
-    (does, steps, dests)
+    Lists { does, steps, dests }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -798,7 +826,8 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let lists = does_of(&written, runs);
+    let (does, steps) = (&lists.does, &lists.steps);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -1253,7 +1282,8 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps, mut dests) = does_and_fills(written, runs, true);
+        let mut lists = does_and_fills(written, runs, true);
+        let (does, steps, dests) = (&mut lists.does, &lists.steps, &mut lists.dests);
         // What the submission would wait for without the card's steps, refused here: taking
         // them skips that wait (`late_blocked`), so a copy at its place must not need it. Its
         // source written by flights: through upload memory, the bytes put there are stale
@@ -1281,7 +1311,7 @@ impl Host {
                 }
             }
         }
-        let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
+        let by_source = placed_reads() && read_behind_placed(does, written) > 0;
         if mode != PlacedWait::Off {
             let read = placed_read_ranges(&does, written);
             if !read.is_empty() {

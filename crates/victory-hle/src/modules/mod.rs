@@ -31,6 +31,8 @@ pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub(crate) mod title_free;
 pub mod xasync;
 pub mod xboxbvh;
 pub mod xg;

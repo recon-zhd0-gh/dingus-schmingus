@@ -109,6 +109,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
+#ifdef CLEAN
+        c = min(c, float3(30.0, 30.0, 30.0));
+#endif
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
@@ -124,6 +127,9 @@ void mean() {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     float3 slow = was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
+#ifdef CLEAN
+    slow = min(slow, 2.0);
+#endif
     cells[CELLS] = float4(slow, 1.0);
     if (floor_share <= 0.0) return;
     // How far the view is: the mean distance of 16x9 points of the scene (at most 50 m each).
@@ -216,6 +222,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+#ifdef CLEAN
+    cap = min(cap, 0.5);
+#endif
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -394,7 +403,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+#ifdef CLEAN
+    // Without ray tracing, CS_ScreenProbes_TemporalResolve leaves stale probe
+    // tiles (16x16 blocks) where probes got no hits, and `max` keeps them:
+    // the mosaic on faces and hair. Near surfaces take `found`; past 100 m
+    // `was` comes back, fully by 250 m, for the sky's light.
+    float sky = saturate((c.z - 100.0) / 150.0);
+    float3 now = lerp(found, max(was, found), sky);
+#else
     float3 now = max(was, found);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -1084,8 +1102,12 @@ pub(crate) const AMBIENT_PASSES: [(&str, &str); 8] = [
 
 /// [`AMBIENT`] as one pass compiles it (`ambient.rs`).
 #[allow(dead_code)]
-pub(crate) fn ambient_source(part: &str) -> String {
-    format!("#define {part}\n{AMBIENT}")
+pub(crate) fn ambient_source(part: &str, clean: bool) -> String {
+    if clean {
+        format!("#define {part}\n#define CLEAN\n{AMBIENT}")
+    } else {
+        format!("#define {part}\n{AMBIENT}")
+    }
 }
 
 /// An argument clamp ([`INDIRECT_CLAMP`], [`INDIRECT_BATCH_CLAMP`]) with its three settings
@@ -1119,7 +1141,8 @@ pub(crate) fn forms() -> Vec<(String, &'static str, &'static str)> {
         (SEND_SCATTER.to_owned(), "main", "cs_5_1"),
     ];
     for (part, entry) in AMBIENT_PASSES {
-        out.push((ambient_source(part), entry, "cs_5_1"));
+        out.push((ambient_source(part, false), entry, "cs_5_1"));
+        out.push((ambient_source(part, true), entry, "cs_5_1"));
     }
     for source in [INDIRECT_CLAMP, INDIRECT_BATCH_CLAMP] {
         for widest in INDIRECT_WIDEST {

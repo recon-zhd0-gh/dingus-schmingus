@@ -11,6 +11,122 @@ mod display;
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
 #[cfg(any(windows, test))]
+const RAW_DEFAULTS_ENV: &str = "VICTORY_RAW_DEFAULTS";
+
+/// Recommended non-blocking, lock-free, and async-submission defaults applied
+/// on `victory run --execute` whenever the caller did not set the variable
+/// explicitly (opt-out: `VICTORY_RAW_DEFAULTS=1`). This ensures direct
+/// launches (e.g. via custom launchers) get the same responsive pipeline as
+/// the tuned play script without overriding any explicit user setting.
+#[cfg(any(windows, test))]
+const RECOMMENDED_DEFAULTS: &[(&str, &str)] = &[
+    // Async list translation & submission pipeline.
+    ("VICTORY_THIN", "1"),
+    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_RELAY", "2"),
+    ("VICTORY_RELAY_COPY", "1"),
+    ("VICTORY_WIDE_BACK", "1"),
+    ("VICTORY_CARD_REHASH_RUNS", "1"),
+    ("VICTORY_JOIN_COPIES", "1"),
+    ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_CARD_AWAKE", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_INDIRECT_WINDOW", "1"),
+    ("VICTORY_INDIRECT_BATCH", "2"),
+    ("VICTORY_UPLOAD_AHEAD", "1"),
+    ("VICTORY_SHOW_AFTER", "1"),
+    ("VICTORY_MAP_THREADS", "1"),
+    ("VICTORY_WC_NO_BACK", "1"),
+    ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    ("VICTORY_SOFT_VIEWS", "copies"),
+    ("VICTORY_PRESENT_RELEASE", "2"),
+    // Non-blocking texture & residency pipeline.
+    ("VICTORY_TEXTURE_POOL", "1"),
+    ("VICTORY_RIPE_BLOCKS", "0"),
+    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_TEXTURE_CATCHUP", "0"),
+    ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    ("VICTORY_PRELUDE_UPLOADS", "1"),
+    ("VICTORY_SHOW_NEW_LATER", "1"),
+    ("VICTORY_POOL_SMALL", "0"),
+    ("VICTORY_TABLED_REREAD", "1"),
+    ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
+    ("VICTORY_TEXSPK_PASS_MS", "8"),
+    ("VICTORY_PRESSURE_RELATIVE", "1"),
+    // Lock-free heap sync, guard, and scheduler tuning.
+    ("VICTORY_PASSES_HOT", "1"),
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    ("VICTORY_ASK_FIRST", "1"),
+    ("VICTORY_OFF_LINE", "1"),
+    ("VICTORY_FAULT_UNLOCKED", "1"),
+    ("VICTORY_STORE_BESIDE", "1"),
+    ("VICTORY_GUARD_HOT", "50"),
+    ("VICTORY_HEAP_SYNC_FIRST", "1"),
+    ("VICTORY_SYNC_IN_PLACE", "1"),
+    ("VICTORY_SPANS_QUICK", "1"),
+    ("VICTORY_SYNC_FINE", "1"),
+    ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
+    ("VICTORY_HELPER_PRIORITY", "1"),
+    // Rendering, shader/PSO responsiveness, and display.
+    ("VICTORY_EARLY_DEPTH", "1"),
+    ("VICTORY_PIPELINE_BOOK", "1"),
+    ("VICTORY_KEEP_SHOWN", "2"),
+    ("VICTORY_QUEUE_SNAPSHOT", "1"),
+    ("VICTORY_D3D12_BACKGROUND", "0"),
+    ("VICTORY_PIPELINE_WAIT_MS", "0"),
+    ("VICTORY_COMPUTE_WAIT_MS", "150"),
+    ("VICTORY_LIBRARY_SAVE_BUSY_S", "180"),
+    ("VICTORY_DPI_AWARE", "1"),
+];
+
+/// Stand-in ambient lighting defaults for non-RT runs (skipped when HWRT is
+/// active or when `VICTORY_RAW_DEFAULTS=1`).
+#[cfg(any(windows, test))]
+const RECOMMENDED_NORT_AMBIENT_DEFAULTS: &[(&str, &str)] = &[
+    ("VICTORY_AMBIENT", "0.85"),
+    ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_SPECULAR", "1"),
+    ("VICTORY_AMBIENT_CLEAN", "1"),
+];
+
+#[cfg(any(windows, test))]
+fn compute_recommended_defaults<F>(raw: bool, hwrt: bool, mut is_set: F) -> Vec<(&'static str, &'static str)>
+where
+    F: FnMut(&str) -> bool,
+{
+    if raw {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(k, v) in RECOMMENDED_DEFAULTS {
+        if !is_set(k) {
+            out.push((k, v));
+        }
+    }
+    if !hwrt {
+        for &(k, v) in RECOMMENDED_NORT_AMBIENT_DEFAULTS {
+            if !is_set(k) {
+                out.push((k, v));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn apply_recommended_defaults() {
+    let raw = std::env::var_os(RAW_DEFAULTS_ENV).is_some_and(|v| v == "1");
+    let hwrt = std::env::var_os("VICTORY_HWRT").is_some_and(|v| v == "1")
+        || std::env::var("VICTORY_BENCH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("rt"));
+    let to_set = compute_recommended_defaults(raw, hwrt, |k| std::env::var_os(k).is_some());
+    for (k, v) in to_set {
+        // SAFETY: invoked at the start of `run()` before any worker or title threads spawn.
+        unsafe { std::env::set_var(k, v) };
+    }
+}
+
+#[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
 }
@@ -116,6 +232,7 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        apply_recommended_defaults();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -984,6 +1101,18 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn recommended_defaults_respect_raw_hwrt_and_existing_env() {
+        assert!(super::compute_recommended_defaults(true, false, |_| false).is_empty());
+        let nort = super::compute_recommended_defaults(false, false, |k| k == "VICTORY_THIN");
+        assert!(!nort.iter().any(|&(k, _)| k == "VICTORY_THIN"));
+        assert!(nort.iter().any(|&(k, v)| k == "VICTORY_COMPUTE_WAIT_MS" && v == "150"));
+        assert!(nort.iter().any(|&(k, v)| k == "VICTORY_AMBIENT" && v == "0.85"));
+        let rt = super::compute_recommended_defaults(false, true, |_| false);
+        assert!(!rt.iter().any(|&(k, _)| k == "VICTORY_AMBIENT"));
+        assert!(rt.iter().any(|&(k, v)| k == "VICTORY_PRESENT_RELEASE" && v == "2"));
     }
 }
 
