@@ -328,6 +328,20 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// The list of ours to [`BACKS`] once its submission took its host lists
+    /// (`crate::list::detach`): it is closed, and not kept from other
+    /// recordings until the title resets its list or lets go of it.
+    pub(crate) fn return_back(&self) {
+        let back = {
+            let mut inner = held(&self.inner);
+            if !inner.closed || inner.back == 0 {
+                return;
+            }
+            std::mem::replace(&mut inner.back, 0)
+        };
+        recycle_back(back);
+    }
+
     /// Translates what there is.
     fn run(&self) {
         loop {
@@ -411,6 +425,48 @@ impl Recording {
     }
 }
 
+/// The most lists of ours kept in [`BACKS`].
+const BACKS_CAP: usize = 512;
+
+/// Lets go of a list of ours past [`BACKS_CAP`]; its host lists go to
+/// `list::IDLE`, warm.
+///
+/// # Safety
+/// `back` is from `Box::into_raw` ([`back_list`]), closed, and nobody else's:
+/// it was never handed to the title, so its count of references is 0 and
+/// `object::release_boxed` would leave it (and its host lists) behind.
+unsafe fn reclaim_back(back: usize) {
+    // SAFETY: as the caller promises.
+    let mut boxed = unsafe { Box::from_raw(back as *mut List) };
+    #[cfg(windows)]
+    {
+        if let Some(host) = boxed.host.take() {
+            super::return_idle_host(host);
+        }
+        for part in std::mem::take(&mut boxed.earlier) {
+            super::return_idle_host(part.host);
+        }
+    }
+    drop(boxed);
+}
+
+/// A closed list of ours to `backs`, or let go of past `cap`.
+fn recycle_into(backs: &Mutex<Vec<usize>>, cap: usize, back: usize) {
+    let mut kept = held(backs);
+    if kept.len() < cap {
+        kept.push(back);
+        return;
+    }
+    drop(kept);
+    // SAFETY: from `back_list`, closed, and handed over by its recording.
+    unsafe { reclaim_back(back) };
+}
+
+/// A closed list of ours to [`BACKS`], or let go of past [`BACKS_CAP`].
+fn recycle_back(back: usize) {
+    recycle_into(&BACKS, BACKS_CAP, back);
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -421,7 +477,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let back = std::mem::replace(&mut inner.back, 0);
+            recycle_back(back);
         }
     }
 }
@@ -1267,5 +1324,53 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A list of ours as `back_list` makes it: never handed to the title,
+    /// its count of references 0 (thin here: no host list in the tests).
+    fn a_back() -> usize {
+        Box::into_raw(super::super::boxed(0, std::ptr::null(), true)) as usize
+    }
+
+    /// A recording gives its list of ours back once it is closed, once, and
+    /// not again when it goes; such a list is let go of whole.
+    #[test]
+    fn a_closed_back_is_returned_once() {
+        let r = Recording::new(0);
+        let back = a_back();
+        held(&r.inner).back = back;
+        // Still open: kept.
+        r.return_back();
+        assert_eq!(held(&r.inner).back, back);
+        held(&r.inner).closed = true;
+        r.return_back();
+        assert_eq!(held(&r.inner).back, 0);
+        r.return_back();
+        drop(r);
+        let returned = {
+            let mut backs = held(&BACKS);
+            assert!(!backs.contains(&0));
+            assert_eq!(backs.iter().filter(|&&p| p == back).count(), 1);
+            let at = backs.iter().position(|&p| p == back).unwrap();
+            backs.remove(at)
+        };
+        // SAFETY: ours alone, from `Box::into_raw`.
+        unsafe { reclaim_back(returned) };
+    }
+
+    /// Past the cap a list of ours is let go of, not kept.
+    #[test]
+    fn backs_past_the_cap_are_let_go_of() {
+        let backs = Mutex::new(Vec::new());
+        let made: Vec<usize> = (0..3).map(|_| a_back()).collect();
+        for &b in &made {
+            recycle_into(&backs, 2, b);
+        }
+        let kept = std::mem::take(&mut *held(&backs));
+        assert_eq!(kept, made[..2]);
+        for b in kept {
+            // SAFETY: ours alone, from `Box::into_raw`.
+            unsafe { reclaim_back(b) };
+        }
     }
 }

@@ -332,8 +332,39 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| match h.new_list() {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host command list");
+                None
+            }
+        }),
     }
+}
+
+/// A host list of one of our own backing lists let go of (`list/thin`),
+/// never submitted or with its submissions run: kept for [`fresh_list`] as
+/// [`recycle`] keeps those that ran, not thrown away warm.
+#[cfg(windows)]
+pub(super) fn return_idle_host(host: crate::host::HostList) {
+    if !pools() || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        host.give_prelude();
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let overflow = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes));
+            idle.1 += bytes;
+            None
+        } else {
+            Some(host)
+        }
+    };
+    // Let go of outside the lock.
+    drop(overflow);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -685,13 +716,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: (!thin).then(fresh_list).flatten(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
