@@ -13023,6 +13023,17 @@ impl Meter {
                     crate::pipeline::made(),
                     mb(used.saturating_sub(ours))
                 );
+                // Texture blocks emptied while over the budget (VICTORY_TEXTURE_COMPACT).
+                if crate::resource::compact_on() {
+                    tracing::info!(
+                        "since the start {} host copies made again elsewhere ({} MB) to empty texture blocks, {} blocks given \
+                         back, {} given up (VICTORY_TEXTURE_COMPACT)",
+                        crate::resource::COMPACTED[0].load(Ordering::Relaxed),
+                        mb(crate::resource::COMPACTED[1].load(Ordering::Relaxed)),
+                        crate::pool::DRAINED[0].load(Ordering::Relaxed),
+                        crate::pool::DRAINED[1].load(Ordering::Relaxed),
+                    );
+                }
                 // Long sessions (#414), log only: host slots keeping released resources alive (a
                 // window of 65,536 slots a minute, in turn), and the write watch's journal size.
                 {

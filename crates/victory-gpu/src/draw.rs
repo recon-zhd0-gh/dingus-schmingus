@@ -4256,9 +4256,16 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             let mut in_pc = false;
+            // Its host copy was let go to be made again in another block
+            // (`crate::resource::compact`).
+            let moved = rest(1, || host.texture_slot_moved(index));
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                // (Such a slot has its texture in this sense: the new copy
+                // takes what the old one gives back, in a block that stays;
+                // not in the PC's memory, nor made small.)
+                let has_its_texture = moved
+                    || reupload_when_full()
+                        && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 in_pc = !has_its_texture && pc_room;
                 // Room neither on the card nor in the PC's memory: the
                 // texture is made from its small levels instead of waiting
@@ -4342,8 +4349,9 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && (moved
+                    || crate::resource::held_only()
+                        && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle))));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -4428,7 +4436,9 @@ impl State {
                 && late
                 && (texture.is_some_and(crate::pool::fresh) || unlanded)
                 && !crate::texture::ahead::there(resource);
-            if same && list.is_none() && (after_list || (shows_other && unlanded)) {
+            // (A moved slot whose new copy another slot made and filled is
+            // flipped to it after a list too.)
+            if same && list.is_none() && (after_list || (shows_other && (unlanded || moved))) {
                 hand_back(true, again_in == 1);
                 continue;
             }
@@ -4444,7 +4454,15 @@ impl State {
                     if shows_other && let Some(handle) = heap.handle(index) {
                         // (Its first upload still on the card: flipped after
                         // the list, as an upload of its own would be.)
-                        if unlanded && let Some(list) = list {
+                        if moved && let Some(list) = list {
+                            // Another slot of the texture had the new copy
+                            // made and filled: this one is made from it too
+                            // (`mirror` leaves a slot of the same view as it
+                            // is, holding the old copy), after the lists
+                            // before this one, which hold that upload.
+                            shown(2, || host.texture_slot_flip_moved(list, index, handle));
+                            host.texture_slot_moved_done(index);
+                        } else if unlanded && let Some(list) = list {
                             shown(2, || host.texture_slot_flip(list, index, handle));
                         } else {
                             shown(2, || {
@@ -4569,7 +4587,12 @@ impl State {
                 && let Some(handle) = heap.handle(index)
                 && let Some(list) = list
             {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+                if moved {
+                    shown(2, || host.texture_slot_flip_moved(list, index, handle));
+                    host.texture_slot_moved_done(index);
+                } else {
+                    shown(2, || host.texture_slot_flip(list, index, handle));
+                }
             }
             if late
                 && let Some(handle) = heap.handle(index)
