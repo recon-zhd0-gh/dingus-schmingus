@@ -119,6 +119,7 @@ fn sweep_once() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::resource::compact();
 }
 
 fn parse_bury_lag(raw: Option<&str>) -> u64 {

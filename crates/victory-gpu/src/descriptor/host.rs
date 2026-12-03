@@ -396,6 +396,18 @@ struct Flip {
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
+    /// To the new copy of a texture whose old one was let go to empty its
+    /// block ([`MOVED_SLOTS`]): made although the slot shows that very view
+    /// (from the old copy). Kept with the flip when [`safe_show`] puts it
+    /// off, or a bake takes it and gives it back.
+    moved: bool,
+}
+
+/// Whether flip `f` leaves its slot, which shows the record `shown`, as it
+/// is: it shows the flip's view already, and not from a copy let go
+/// ([`Flip::moved`]).
+fn flip_skips(shown: u64, f: &Flip) -> bool {
+    shown == f.key && !f.moved
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -1364,6 +1376,47 @@ pub(crate) fn page_written(at: usize, len: usize) {
         }
     }
     ranges.push((start, end));
+}
+
+/// Title memory whose placed textures' host copies were let go to be made
+/// again in another block (`crate::resource::compact`), until a texture pass
+/// takes the ranges ([`moved`]).
+static MOVED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The slots (heap, index) that still show such a copy: the pass makes the
+/// new one, uploads it, and flips the slot to it when the upload has run, as
+/// for a slot that shows the texture by another view
+/// (`HostHeap::texture_slot_shows_other`); the flip is made although the
+/// slot shows that very view ([`Flip::moved`]). Left to itself a slot made
+/// from the same view kept the old copy for good, and with it the block.
+static MOVED_SLOTS: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+
+/// Whether [`MOVED_SLOTS`] may hold any: most passes, and every slot made
+/// null, look no further.
+static ANY_MOVED_SLOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host copy of the placed texture in title memory `[at, at + len)` was
+/// let go to be made again elsewhere ([`MOVED`]).
+pub(crate) fn moved(at: usize, len: usize) {
+    let mut ranges = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if ranges.len() < 1 << 16 {
+        ranges.push((at as u64, at.saturating_add(len) as u64));
+    }
+}
+
+/// Slot `(heap, index)` no longer shows a copy let go ([`MOVED_SLOTS`]).
+fn moved_slot_forget(heap: usize, index: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !ANY_MOVED_SLOTS.load(Relaxed) {
+        return;
+    }
+    let mut slots = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(set) = slots.as_mut() {
+        set.remove(&(heap, index));
+        if set.is_empty() {
+            ANY_MOVED_SLOTS.store(false, Relaxed);
+        }
+    }
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
@@ -3955,7 +4008,7 @@ impl HostHeap {
             self.queue(super::queue_site::OTHER).writes
         };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN) || noted(&MOVED))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -4049,6 +4102,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        self.texture_slots_moved(frame);
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         join(&mut ranges);
         // `VICTORY_VIEW_REPOINT`: slots left out of the spans under this
@@ -4391,6 +4445,53 @@ impl HostHeap {
         true
     }
 
+    /// Takes the ranges of title memory whose host copies were let go to
+    /// empty their block ([`moved`]): the slots of those textures are
+    /// [`HostHeap::texture_slot_moved`] and due from the next frame, made
+    /// again and flipped to the new copy when it is filled.
+    fn texture_slots_moved(&self, frame: u64) {
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if moved.is_empty() {
+            return;
+        }
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            moved.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        if slots.is_empty() {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
+        {
+            let mut set = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            set.get_or_insert_with(Default::default).extend(slots.iter().map(|&slot| (heap, slot)));
+            ANY_MOVED_SLOTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        for &slot in &slots {
+            textures.changed(slot, frame, frame + 1);
+        }
+    }
+
+    /// Whether slot `index` still shows a host copy that was let go to be
+    /// made again elsewhere ([`MOVED_SLOTS`]).
+    pub(crate) fn texture_slot_moved(&self, index: u32) -> bool {
+        if !ANY_MOVED_SLOTS.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let slots = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.as_ref().is_some_and(|s| s.contains(&(std::ptr::from_ref(self) as usize, index)))
+    }
+
+    /// A flip of slot `index` to the new copy was recorded
+    /// ([`HostHeap::texture_slot_flip_moved`]): it is no longer
+    /// [`HostHeap::texture_slot_moved`].
+    pub(crate) fn texture_slot_moved_done(&self, index: u32) {
+        moved_slot_forget(std::ptr::from_ref(self) as usize, index);
+    }
+
     /// Whether host slot `index` shows the placed texture the title's record
     /// at `handle` views, by an earlier view of it.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
@@ -4410,7 +4511,14 @@ impl HostHeap {
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
     pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+        self.flip(list, index, handle, None, false);
+    }
+
+    /// [`HostHeap::texture_slot_flip`] of a slot that shows the record's view
+    /// from a host copy let go to empty its block ([`MOVED_SLOTS`]): made from
+    /// the new copy when `list` has run, although it shows that view.
+    pub(crate) fn texture_slot_flip_moved(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        self.flip(list, index, handle, None, true);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
@@ -4418,7 +4526,7 @@ impl HostHeap {
     /// texture ([`show_after`]).
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+            self.flip(list, index, handle, Some(crate::frame::current()), false);
         }
     }
 
@@ -4474,7 +4582,7 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
+            let flip = Flip { after: 0, heap, index, handle, key, late, moved: false };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -4500,7 +4608,7 @@ impl HostHeap {
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>, moved: bool) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
@@ -4510,7 +4618,7 @@ impl HostHeap {
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
+                flip: Flip { after: 0, heap, index, handle, key, late, moved },
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
@@ -4677,7 +4785,9 @@ impl HostHeap {
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            // (One that shows the view from a copy let go to empty its block
+            // is made again all the same: from the new copy.)
+            if flip_skips(shown, &f) {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
@@ -4822,6 +4932,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        moved_slot_forget(std::ptr::from_ref(self) as usize, index);
         let at = self.at(index);
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => streaming_fallback(&view, at, TAKEN_BACK),
@@ -4848,6 +4959,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        moved_slot_forget(std::ptr::from_ref(self) as usize, index);
         let kept = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => neutral_for(&view, self.at(index)),
             None => {
@@ -6054,7 +6166,7 @@ impl HostHeap {
                 }
                 let after = if sent != 0 { sent } else { crate::host::submissions().0 + 1 };
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
+                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, moved: false };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 let n = SAFE_SHOW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 drop(held);
@@ -6098,7 +6210,7 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
+                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, moved: false };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -10371,12 +10483,12 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), moved: false },
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), moved: false },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -10398,7 +10510,7 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), moved: false },
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -10440,20 +10552,20 @@ mod bake_flip_tests {
         }
         {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            flips.push(Flip { after: 0, heap: target, index: 1, handle: 0, key: 101, late: Some(1) });
-            flips.push(Flip { after: 0, heap: other, index: 2, handle: 0, key: 202, late: Some(1) });
+            flips.push(Flip { after: 0, heap: target, index: 1, handle: 0, key: 101, late: Some(1), moved: false });
+            flips.push(Flip { after: 0, heap: other, index: 2, handle: 0, key: 202, late: Some(1), moved: false });
         }
         {
             let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             pending.push(PendingListFlip {
                 id: id_target,
                 origin: (10, 1),
-                flip: Flip { after: 0, heap: target, index: 1, handle: 0, key: 101, late: Some(1) },
+                flip: Flip { after: 0, heap: target, index: 1, handle: 0, key: 101, late: Some(1), moved: false },
             });
             pending.push(PendingListFlip {
                 id: id_other,
                 origin: (20, 1),
-                flip: Flip { after: 0, heap: other, index: 2, handle: 0, key: 202, late: Some(1) },
+                flip: Flip { after: 0, heap: other, index: 2, handle: 0, key: 202, late: Some(1), moved: false },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -10609,5 +10721,84 @@ mod queue_snapshot_tests {
             assert_eq!(locked.fresh, copied.fresh, "fresh at frame {frame}");
             assert_eq!(locked.checked, copied.checked, "records at frame {frame}");
         }
+    }
+}
+
+/// Slots whose host copy was let go to empty its block
+/// (`crate::resource::compact`, `VICTORY_TEXTURE_COMPACT`).
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    /// A flip to a moved texture's new copy is made although the slot shows
+    /// its view, and keeps saying so when `safe_show` puts it off again or a
+    /// bake takes it from the pending lists and gives it back.
+    #[test]
+    fn a_moved_flip_is_made_on_the_same_view_and_kept_across_requeue() {
+        let flip = |moved| Flip { after: 0, heap: 0x5eed_0001, index: 3, handle: 0, key: 42, late: None, moved };
+        assert!(flip_skips(42, &flip(false)));
+        assert!(!flip_skips(42, &flip(true)));
+        assert!(!flip_skips(41, &flip(false)));
+        // Put off by `safe_show`: the flip itself waits again.
+        let mut f = flip(true);
+        f.after = 7;
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+        let back = {
+            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let at = flips.iter().position(|f| f.heap == 0x5eed_0001).expect("requeued");
+            flips.remove(at)
+        };
+        assert!(back.moved && back.after == 7 && !flip_skips(42, &back));
+        // Taken by a bake and given back.
+        let id = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push(PendingListFlip { id, origin: (5, 1), flip: flip(true) });
+            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        }
+        let taken = take_pending_list_flip(id).expect("pending");
+        assert!(taken.moved);
+    }
+
+    /// Ranges of moved copies wake the texture pass and are taken by it; the
+    /// slots it marks moved are no longer so once their flip is recorded, or
+    /// once they are made null.
+    #[test]
+    fn moved_slots_are_noted_and_forgotten() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        moved(0x7fff_0000_0000, 0x1000);
+        assert!(heap.texture_news().1, "a moved copy wakes the pass");
+        heap.texture_slots_moved(crate::frame::current());
+        assert!(MOVED.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "taken by the pass");
+        let own = std::ptr::from_ref(&heap) as usize;
+        let mark = |index: u32| {
+            MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((own, index));
+            ANY_MOVED_SLOTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        };
+        mark(1);
+        mark(2);
+        assert!(heap.texture_slot_moved(1) && heap.texture_slot_moved(2));
+        assert!(!heap.texture_slot_moved(3));
+        heap.texture_slot_moved_done(1);
+        assert!(!heap.texture_slot_moved(1));
+        // Made null (as when its memory went): forgotten too.
+        let view = View::Shader(0, Some([30, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        let [record, generation] = super::super::words_for(view);
+        let key = u64::from(record) | (u64::from(generation) << 32);
+        {
+            let _slot = heap.made.lock(2);
+            heap.made.set(2, key);
+            heap.unmake(2);
+        }
+        assert!(!heap.texture_slot_moved(2));
+        mark(2);
+        {
+            let _slot = heap.made.lock(2);
+            heap.made.set(2, key);
+            heap.unmake_neutral(2);
+        }
+        assert!(!heap.texture_slot_moved(2));
     }
 }
