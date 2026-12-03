@@ -1241,6 +1241,235 @@ fn console_waves_keep_their_own_meetings_after_a_loop_that_can_cut_threads_short
     assert!(l.group_sync_blocks.is_empty(), "{:?}", l.group_sync_blocks);
 }
 
+/// `v_cmp_gt_u32 vcc, s6, v0`: the threads below the limit in s6.
+const BELOW_LIMIT: u32 = 0x7D88_0006;
+
+/// A tree reduction over 128 threads (two console waves), as compilers emit one: every thread
+/// writes its value to dword t, then each round the group meets and the threads `compare` lets
+/// in (those below the limit in s6: 64, 32, ... 1) add dword t + limit to their sum and write
+/// it to dword t. `cut`: the loop is closed by a plain jump, so no block counts as one every
+/// thread of the group runs.
+fn reduction(compare: u32, cut: bool) -> NativeProgram {
+    let mut words = vec![
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBE86_03C0, // s_mov_b32 s6, 64
+        0xBF8C_C07F, // loop: s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        compare,
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBF88_0008, // s_cbranch_execz restore
+        0x4A06_0006, // v_add_nc_u32 v3, s6, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBEFE_040E, // restore: s_mov_b64 exec, s[14:15]
+        0x9006_8106, // s_lshr_b32 s6, s6, 1
+        0xBF07_8006, // s_cmp_lg_u32 s6, 0
+    ];
+    if cut {
+        words.extend_from_slice(&[
+            0xBF84_0001, // s_cbranch_scc0 out
+            0xBF82_FFEE, // s_branch loop
+        ]);
+    } else {
+        words.push(0xBF85_FFEF); // s_cbranch_scc1 loop
+    }
+    words.extend_from_slice(&[
+        0xE070_1000,
+        0x8002_0201, // out: buffer_store_dword v2, v1, s[8:11], 0 offen
+    ]);
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// [`pair_lowered`] of [`reduction`] with its guard taken wave-wide, `VICTORY_WAVE_RETIRE` as
+/// `retire` says; and the guard's block.
+fn reduction_lowered(native: &NativeProgram, retire: bool) -> (lower::Lowered, usize) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let guard = block_of(&p, "s_cbranch_execz");
+    let was = lower::TEST_WAVE_RETIRE.replace(Some(retire));
+    let l = pair_lowered(native, &p, &HashSet::from([guard]));
+    lower::TEST_WAVE_RETIRE.set(was);
+    (l, guard)
+}
+
+/// The prefix guard is found by its form: the block closed by `s_cbranch_execz` on
+/// `v0 < s6`, its limit the loop's s6, its body the block the fall-through enters. Not for a
+/// guard on another register, nor for a group that is one console wave.
+#[test]
+fn a_reduction_prefix_guard_is_found_by_its_form() {
+    let find = |native: &NativeProgram| {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let guard = block_of(&p, "s_cbranch_execz");
+        let st = structure::structure_wide(&p, &HashSet::from([guard])).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let r = lower::reduction_retire(&lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        (r, p, guard)
+    };
+    let (r, p, guard) = find(&reduction(BELOW_LIMIT, false));
+    let compare = p.blocks[guard].insts.iter().find(|i| i.name() == "v_cmp_gt_u32").expect("the compare");
+    let limit = compare.read(ir::Reg::S(6)).expect("the limit");
+    assert_eq!(r.heads.get(&guard), Some(&limit));
+    let ir::Exit::Branch { not_taken, .. } = p.blocks[guard].exit else { panic!("a branch") };
+    assert_eq!(r.body.get(&not_taken), Some(&limit));
+    assert_eq!(r.body.len(), 1, "only the body: {:?}", r.body);
+
+    // `v_cmp_gt_u32 vcc, s6, v1`: v1 is no thread index
+    let (r, _, _) = find(&reduction(0x7D88_0206, false));
+    assert!(r.heads.is_empty() && r.body.is_empty());
+    // one console wave to the group: no halves of other waves to leave out
+    let mut one = reduction(BELOW_LIMIT, false);
+    if let StageIo::Cs(cs) = &mut one.io {
+        cs.threads = [64, 1, 1];
+    }
+    let (r, _, _) = find(&one);
+    assert!(r.heads.is_empty() && r.body.is_empty());
+}
+
+/// `VICTORY_WAVE_RETIRE=1` in a reduction whose loop every thread of the group runs: the
+/// guard's vote meets at group barriers, which stay outside any branch; the meeting before
+/// the body's LDS read goes behind the upper half's test, with its LDS fence kept. Off, the
+/// translation is what it was; a guard not on the thread index changes nothing either way.
+#[test]
+fn retiring_wave_halves_keep_group_barriers_out_of_their_branches() {
+    let native = reduction(BELOW_LIMIT, false);
+    let (off, _) = reduction_lowered(&native, false);
+    let (on, guard) = reduction_lowered(&native, true);
+    assert_eq!((off.wave_size, on.wave_size), (Some(32), Some(32)));
+    assert_eq!((off.retired_votes, off.retired_meets), (0, 0));
+    assert!(on.group_sync_blocks.contains(&guard), "the vote meets at group barriers: {:?}", on.group_sync_blocks);
+    assert_eq!(on.retired_votes, 0, "a group barrier's vote is never retired");
+    assert!(on.retired_meets >= 1, "the body's read meets behind the test");
+    assert_eq!(on.pair_spin_meets, off.pair_spin_meets, "the same meetings, some behind a test");
+    assert_eq!(on.group_barriers, off.group_barriers, "the same group barriers");
+    assert_eq!(on.group_sync_blocks, off.group_sync_blocks);
+    assert_ne!(on.dxil, off.dxil);
+    if std::env::var_os("VICTORY_WAVE_RETIRE").is_none() {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let unset = pair_lowered(&native, &p, &HashSet::from([block_of(&p, "s_cbranch_execz")]));
+        assert_eq!(unset.dxil, off.dxil, "unset is off");
+    }
+
+    let other = reduction(0x7D88_0206, false);
+    let (a, _) = reduction_lowered(&other, false);
+    let (b, _) = reduction_lowered(&other, true);
+    assert_eq!((b.retired_votes, b.retired_meets), (0, 0));
+    assert_eq!(a.dxil, b.dxil, "no guard on the thread index: unchanged");
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = on.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+/// [`reduction`] on the host GPU (when it takes waves of 32) with and without
+/// `VICTORY_WAVE_RETIRE`: both store what the console does, bit for bit, and finish (a console
+/// wave's halves that left out different meetings would wait out their polls and differ).
+#[test]
+fn retiring_wave_halves_store_the_consoles_reduction_on_the_host() {
+    let native = reduction(BELOW_LIMIT, false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let wide = HashSet::from([block_of(&p, "s_cbranch_execz")]);
+    let shader = |retire: bool| {
+        let was = lower::TEST_WAVE_RETIRE.replace(Some(retire));
+        let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide));
+        lower::TEST_WAVE_RETIRE.set(was);
+        assert_eq!(wave, Some(32));
+        shader
+    };
+    let (off, on) = (shader(false), shader(true));
+    // the console: rounds of limit 64 down to 1, each reading the sums of the round before
+    let console = |s0: u32| {
+        let mut sum: Vec<u32> = (0..128u32).map(|t| s0.wrapping_add(t)).collect();
+        let mut limit = 64;
+        while limit > 0 {
+            let lds = sum.clone();
+            for t in 0..limit {
+                sum[t] = sum[t].wrapping_add(lds[t + limit]);
+            }
+            limit /= 2;
+        }
+        sum
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    for (what, shader) in [("off", &off), ("on", &on)] {
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("the hardware device does not take this program: {e}; not run");
+                return;
+            }
+        };
+        for s0 in [0u32, 1000, 0xFFFF_FF00] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+                    ud[u.index as usize] = s0;
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(128)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            assert_eq!(&out[0][..128], &console(s0)[..], "retire {what}, s0 = {s0:#x}");
+        }
+    }
+    eprintln!("ran on the hardware device: the reduction with and without retiring halves, as the console runs it");
+}
+
+/// With the loop closed by a plain jump no meeting is a group barrier: the guard's vote goes
+/// behind the console wave's own test too (both halves skip it alike, so their meeting counter
+/// stays in step), and so does the body's meeting.
+#[test]
+fn retiring_wave_halves_skip_the_guard_vote_of_a_console_wave_past_the_limit() {
+    let native = reduction(BELOW_LIMIT, true);
+    let (off, _) = reduction_lowered(&native, false);
+    let (on, _) = reduction_lowered(&native, true);
+    assert_eq!(on.wave_size, Some(32));
+    assert!(on.group_sync_blocks.is_empty(), "{:?}", on.group_sync_blocks);
+    assert_eq!(on.retired_votes, 1, "the guard's vote");
+    assert!(on.retired_meets >= 1, "the body's read");
+    assert_eq!(on.pair_spin_meets, off.pair_spin_meets);
+    assert_eq!(on.group_barriers, off.group_barriers);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = on.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
 /// Which LDS accesses need the host waves of their console wave to meet
 /// ([`lower::LdsOrder`]): before a barrier a lane writes its dword and reads it back (the
 /// order counts); after it the lanes read and add with atomics only (it does not: a read
