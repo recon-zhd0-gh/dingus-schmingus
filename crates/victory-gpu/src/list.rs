@@ -1622,14 +1622,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        // A copy step as a buffer copy's (not a step of ours that may write
+        // anywhere): it joins the copies beside it, and the submission knows
+        // what it writes. (Unmapped memory is left alone there, as here.)
+        list.defer_copy(dst as usize as *mut u8, src as usize as *const u8, len);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -2006,16 +2002,39 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        // (On the stack: 8 targets at most, the call is made per pass.)
+        let (mut range, mut more) = ([0u64; 8], Vec::new());
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            one_range_handles(first, count, &mut range, &mut more)
         } else {
-            items(handles, count).to_vec()
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
+    }
+
+    /// The `count` handles of one range from `first`, at the render target
+    /// view size (128 bytes): in `range` when they fit, else in `more`.
+    pub(super) fn one_range_handles<'a>(
+        first: u64,
+        count: u32,
+        range: &'a mut [u64; 8],
+        more: &'a mut Vec<u64>,
+    ) -> &'a [u64] {
+        let handles: &mut [u64] = match range.get_mut(..count as usize) {
+            Some(handles) => handles,
+            None => {
+                more.resize(count as usize, 0);
+                more
+            }
+        };
+        for (i, h) in handles.iter_mut().enumerate() {
+            *h = first + 128 * i as u64;
+        }
+        handles
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2640,6 +2659,24 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// One range of targets gives the handles it did when they were collected
+    /// into a list: on the stack up to 8, past that as many as asked for.
+    #[cfg(windows)]
+    #[test]
+    fn one_range_of_targets_gives_every_handle() {
+        let mut range = [u64::MAX; 8];
+        let mut more = Vec::new();
+        for count in [0u32, 1, 3, 8, 9, 12] {
+            let expected: Vec<u64> = (0..u64::from(count)).map(|i| 0x1000 + 128 * i).collect();
+            let handles = state::one_range_handles(0x1000, count, &mut range, &mut more);
+            assert_eq!(handles, &expected[..], "{count} targets");
+        }
+        // Up to 8 the list is not touched.
+        let mut more = Vec::new();
+        state::one_range_handles(0x2000, 8, &mut range, &mut more);
+        assert_eq!(more.capacity(), 0);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

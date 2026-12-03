@@ -652,7 +652,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_blob) = match root_signature(&host.device, &host.roots, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -1076,8 +1076,42 @@ fn mesh_pipeline(
     }
 }
 
+/// Host root signatures by their serialized blob, so pipelines with the same
+/// root layout share one object (and a draw switching between them keeps
+/// `State::host_args`). Held by the [`Host`](crate::host::Host) whose device
+/// made them: the objects go with it, and no other device's object is ever
+/// handed out for a blob.
+#[derive(Default)]
+pub(crate) struct Roots(std::sync::Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>);
+
+impl Roots {
+    /// The root signature for `bytes`: the one made before for the same
+    /// blob, else one `make` makes (outside the lock), kept for later.
+    fn get_or_make(
+        &self,
+        bytes: &[u8],
+        make: impl FnOnce() -> windows::core::Result<ID3D12RootSignature>,
+    ) -> windows::core::Result<ID3D12RootSignature> {
+        if let Some(made) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(bytes) {
+            return Ok(made.clone());
+        }
+        let made = make()?;
+        let mut roots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread may have made one for the same blob meanwhile: the
+        // first kept wins, so every pipeline names the same object.
+        Ok(roots.entry(bytes.to_vec()).or_insert(made).clone())
+    }
+
+    /// How many distinct root signatures are kept.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 fn root_signature(
     device: &ID3D12Device,
+    roots: &Roots,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
@@ -1119,7 +1153,8 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let root = roots.get_or_make(bytes, || device.CreateRootSignature(0, bytes))?;
+        Ok((root, bytes.to_vec()))
     }
 }
 
@@ -1193,7 +1228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) = root_signature(&host.device, &host.roots, &[], &[], false).unwrap();
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1207,6 +1242,41 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
         );
+    }
+
+    /// A root signature is made once per serialized layout: identical
+    /// layouts get the object made first, distinct ones objects of their own.
+    /// (Counted by the cache's makes, not by the objects' references: the
+    /// runtime may hand out one object for one blob itself, and other tests
+    /// hold the same ones.)
+    #[test]
+    fn identical_root_layouts_share_one_root_signature() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let roots = Roots::default();
+        let made = std::cell::Cell::new(0);
+        let make = |bytes: &[u8]| {
+            made.set(made.get() + 1);
+            // SAFETY: a serialized root signature.
+            unsafe { host.device.CreateRootSignature::<ID3D12RootSignature>(0, bytes) }
+        };
+        // Graphics (with the input assembler flag) and compute serialize apart.
+        let (_, graphics) = root_signature(&host.device, &Roots::default(), &[], &[], false).unwrap();
+        let (_, compute) = root_signature(&host.device, &Roots::default(), &[], &[], true).unwrap();
+        assert_ne!(graphics, compute);
+        let a = roots.get_or_make(&graphics, || make(&graphics)).unwrap();
+        let b = roots.get_or_make(&graphics, || make(&graphics)).unwrap();
+        assert_eq!(made.get(), 1, "the same layout made a second root signature");
+        assert_eq!(a.as_raw(), b.as_raw());
+        let c = roots.get_or_make(&compute, || make(&compute)).unwrap();
+        assert_eq!(made.get(), 2);
+        assert_eq!(roots.len(), 2);
+        // What `root_signature` hands out comes from the cache it is given.
+        let (d, _) = root_signature(&host.device, &roots, &[], &[], true).unwrap();
+        assert_eq!(d.as_raw(), c.as_raw());
+        assert_eq!(roots.len(), 2);
     }
 
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
@@ -1294,7 +1364,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) = root_signature(&host.device, &host.roots, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
         // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,

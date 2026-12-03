@@ -71,6 +71,9 @@ pub(crate) struct Host {
     /// With [`relay_copy`]: the card's copy queue and the list for it, made
     /// once ([`Host::relay_copying`]); `None` inside if they could not be.
     relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
+    /// Pipeline root signatures by their blob, made on `device` and let go
+    /// of with it ([`crate::pipeline::host::Roots`]).
+    pub(crate) roots: crate::pipeline::host::Roots,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1736,6 +1739,7 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
+            roots: Default::default(),
         };
         // Before textures and the swap chain take the card's memory.
         host.update_vram_reservation();
@@ -2106,6 +2110,32 @@ mod tests {
         }
     }
 
+    /// A copy says whether it was whole: one that read everything in one go
+    /// is, one over a hole (zeros there, piece by piece) is not. (What
+    /// `Placed::prepare` reads back to check only when it is not.)
+    #[test]
+    fn a_copy_tells_whether_it_was_whole() {
+        use windows_sys::Win32::System::Memory::*;
+        const K: usize = 1 << 16;
+        // SAFETY: a reservation of ours, its first block committed.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 2 * K, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!at.is_null());
+            assert!(!VirtualAlloc(at.cast(), K, MEM_COMMIT, PAGE_READWRITE).is_null());
+            at.write_bytes(0x5a, K);
+            let mut out = vec![0xeeu8; K];
+            assert!(super::copy_mapped_whole(out.as_mut_ptr(), at, K, false));
+            assert!(out.iter().all(|&b| b == 0x5a));
+            assert!(super::copy_mapped_whole(out.as_mut_ptr(), at, 0, false), "nothing to copy is whole");
+            // Over the block that is not there: zeros for it, and not whole.
+            let mut out = vec![0xeeu8; 2 * K - 100];
+            assert!(!super::copy_mapped_whole(out.as_mut_ptr(), at.add(100), 2 * K - 100, false));
+            assert!(out[..K - 100].iter().all(|&b| b == 0x5a));
+            assert!(out[K - 100..].iter().all(|&b| b == 0));
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2176,6 +2206,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
+    /// Whether a twin in `twins` may be `writing` ([`HostList::twin_use`]):
+    /// [`HostList::twins_written`], after every draw, takes the lock only
+    /// then. Set under that lock, after the twin.
+    has_writing_twins: std::sync::atomic::AtomicBool,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -2209,6 +2243,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Another number for each recording of the list (made, then at each
+    /// [`HostList::reset`]); no two lists have the same ([`HostList::use_id`]).
+    use_id: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -3739,7 +3776,10 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
-    /// Work that may write title memory.
+    /// Work that may write title memory. (None records it now: title copies
+    /// are `Copy` steps; kept, with [`HostList::defer`], for work that is
+    /// not one.)
+    #[allow(dead_code)]
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
@@ -3849,6 +3889,9 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// What `copies` refresh in front of a submission's steps, folded as they
+    /// are recorded ([`front`]).
+    front: front::FrontAcc,
     uploads: Vec<ID3D12Resource>,
     /// Pooled per-copy upload buffers returned to [`LIST_UPLOAD_POOL`] when dropped.
     pooled_uploads: Vec<ListUpload>,
@@ -5626,6 +5669,7 @@ impl Drop for ProfClose<'_> {
     }
 }
 mod fps;
+mod front;
 mod mark;
 mod panel;
 mod place;
@@ -6064,6 +6108,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                has_writing_twins: std::sync::atomic::AtomicBool::new(false),
                 prof: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
@@ -6076,6 +6121,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                use_id: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -8920,6 +8966,9 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
+        if !found.is_empty() {
+            deferred.front.on_put_in();
+        }
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
@@ -9013,10 +9062,17 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        // A new recording: what draw states keyed by the last one is stale
+        // (as `first_use` forgets everything above).
+        self.use_id.store(next_epoch(), Ordering::Relaxed);
         // Its writes ran (every submission of the recording has): its query answers go.
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).reset();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.clear();
+            self.has_writing_twins.store(false, Ordering::Relaxed);
+        }
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -9087,6 +9143,14 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// This recording of the list: another number after each reset, and
+    /// never one another list has. What a draw state did once per recording
+    /// (what [`HostList::first_use`] tells, but without its lock) is keyed
+    /// by it.
+    pub(crate) fn use_id(&self) -> u64 {
+        self.use_id.load(Ordering::Relaxed)
     }
 
     /// A title call that may record into the list (all but indirect
@@ -9265,7 +9329,11 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                // (Under the lock, after the twin: `twins_written`.)
+                self.has_writing_twins.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -9401,6 +9469,11 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        // Most draws write no twin: no lock for them. (A twin marked writing
+        // after this finds the mark set again for the next draw.)
+        if !self.has_writing_twins.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
@@ -9730,6 +9803,7 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            deferred.front.on_refresh(key.0, address, address + len);
         }
     }
 
@@ -9748,6 +9822,7 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.front.on_gpu_write(key.0);
         }
     }
 
@@ -10133,6 +10208,7 @@ impl HostList {
 
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
+    #[allow(dead_code)]
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
@@ -10155,7 +10231,10 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging));
+        let mut deferred = self.deferred();
+        let at = deferred.copies.len();
+        deferred.copies.push(Step::Texture(staging));
+        deferred.front.on_texture(at);
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -10164,7 +10243,9 @@ impl HostList {
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         self.has_prelude_uploads.store(true, Ordering::Relaxed);
         let mut deferred = self.deferred();
+        let at = deferred.copies.len();
         deferred.copies.push(Step::Texture(upload.staging()));
+        deferred.front.on_texture(at);
         deferred.prelude_uploads.push(upload);
     }
 
@@ -10864,6 +10945,8 @@ fn refresh_front() -> bool {
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+/// (What [`front::Join`] gives from the lists' folds; kept as its reference.)
+#[cfg(test)]
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     // (Copy, from, to), in the order they come, and the part that gave it to
@@ -11243,16 +11326,42 @@ impl Batch {
         }
         let mut due = Vec::new();
         self.touches.clear();
+        // Each list's refreshes and writes as folded while it was recorded
+        // ([`front`]); a list whose steps were put in among afterwards, step
+        // by step. (Diagnostics builds go over the refreshes all the same,
+        // for `GAPS`.)
+        let mut join = front::Join::default();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                self.touches.push(Touch::Part);
+                join.touch(Touch::Part);
             }
-            for step in &list.deferred().copies {
+            let deferred = list.deferred();
+            if deferred.front.whole() {
+                join.list(&deferred.front);
+                if wide_textures() {
+                    for &at in deferred.front.textures() {
+                        if let Some(Step::Texture(staging)) = deferred.copies.get(at)
+                            && self.texture_due(staging)
+                        {
+                            due.push(staging.clone());
+                        }
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                self.touches.extend(
+                    refreshes_of(&deferred.copies)
+                        .map(|(shadow, at, len)| Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, at, at + len)),
+                );
+                continue;
+            }
+            for step in &deferred.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
+                        #[cfg(feature = "diagnostics")]
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        join.touch(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => join.touch(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
@@ -11294,7 +11403,7 @@ impl Batch {
             GAPS[2].fetch_add(pieces, Ordering::Relaxed);
             GAPS[3].fetch_add(by.len() as u64, Ordering::Relaxed);
         }
-        let found = front_spans(self.touches.drain(..));
+        let found = join.spans();
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
@@ -11622,18 +11731,26 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_whole(dst, src, len, title_dst);
+}
+
+/// [`copy_mapped`], telling whether the whole range was copied in one read:
+/// `false` if it was not (a page missing on either side: the copy went
+/// piece by piece, or a title destination was left alone), when what the
+/// destination holds is not known here.
+pub(crate) fn copy_mapped_whole(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) -> bool {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
-            return;
+            return true;
         }
-        2 => return,
+        2 => return false,
         _ => {}
     }
     if len == 0 {
-        return;
+        return true;
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -11646,7 +11763,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
     if ask_first && !crate::texture::committed(dst, len) {
-        return;
+        return false;
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded, and it
@@ -11663,14 +11780,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        return;
+        return true;
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
+        return false;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
@@ -11683,6 +11800,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    false
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
