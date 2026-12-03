@@ -100,6 +100,12 @@ pub(crate) struct Lowered {
     /// Console wave meetings emitted as an LDS counter and a spin ([`with_pair_meetings`]).
     #[cfg(test)]
     pub pair_spin_meets: u32,
+    /// Prefix-guard votes and LDS meetings of its body put behind a retiring wave's own test
+    /// (`VICTORY_WAVE_RETIRE=1`, [`Retire`]).
+    #[cfg(test)]
+    pub retired_votes: u32,
+    #[cfg(test)]
+    pub retired_meets: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -462,6 +468,10 @@ struct Lower<'a> {
     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
     pair_waves: u32,
     pair_base: Option<V>,
+    /// With `pairs`: the prefix guards whose meetings a console wave's two halves leave out
+    /// together where neither has a lane below the guard's limit (`VICTORY_WAVE_RETIRE=1`,
+    /// [`reduction_retire`]).
+    retire: Retire,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -524,6 +534,10 @@ struct Lower<'a> {
     group_sync_blocks: Vec<usize>,
     #[cfg(test)]
     pair_spin_meets: u32,
+    #[cfg(test)]
+    retired_votes: u32,
+    #[cfg(test)]
+    retired_meets: u32,
     /// The last iteration count made ([`Lower::count_iteration`]): its value and the limit.
     last_count: Option<(V, V)>,
     /// Blocks run by a lane that left a loop of a walk over title memory at [`LOOP_LIMIT`]
@@ -1767,6 +1781,8 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`filter_3d_on`], for its thread only.
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`wave_retire_on`], for its thread only.
+    pub(super) static TEST_WAVE_RETIRE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
@@ -2214,6 +2230,194 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// `VICTORY_WAVE_RETIRE=1`: in a console wave64 program of several console waves to a group on
+/// a host of 32-lane waves ([`with_pair_meetings`]), the halves of a console wave leave out the
+/// rendezvous of a prefix guard ([`reduction_retire`]) where its limit says neither has a lane
+/// there. Off by default until checked against the baseline on hardware. Part of the
+/// translation: the shader cache keys on it.
+fn wave_retire_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE_RETIRE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_RETIRE").is_some_and(|v| v == "1"))
+}
+
+/// The prefix guards of a tree reduction ([`reduction_retire`]), by IR block.
+///
+/// A guard `if (thread < limit)` (unsigned, `limit` a scalar register: the same in both halves
+/// of a console wave) skips its body by `s_cbranch_execz` unless some thread of the console
+/// wave is below the limit. Each half knows the limit and its console wave's first thread
+/// (`wave_base`), so both halves reach the same decision without exchanging anything:
+/// - Where the whole console wave is at or past the limit, both skip the vote at the guard and
+///   take the branch past the body, as the console does.
+/// - Where its upper half (threads 32..63) is, neither half meets around the body's LDS accesses:
+///   the upper half has no lane there, the vote at the guard met before the body, and the next
+///   access of the upper half that needs order meets again after it. An LDS fence stays.
+///
+/// Both halves leave out the same meetings, so their meeting counter stays in step. Never a
+/// group barrier: not where every thread of the group meets ([`Lower::group_uniform_meet`]),
+/// and `s_barrier` is lowered as before.
+#[derive(Debug, Default)]
+pub(super) struct Retire {
+    /// Blocks closed by such a guard, and its limit.
+    pub(super) heads: HashMap<usize, Value>,
+    /// The blocks of a guard's body (those its fall-through edge dominates) where EXEC never
+    /// holds a lane the guard left out, and the limit.
+    pub(super) body: HashMap<usize, Value>,
+}
+
+/// [`Retire`]'s guards in a wave64 compute program whose group is one row of whole console
+/// waves (`[64 n, 1, 1]`, n > 1): found by their form, for any program. A block taken wave-wide
+/// ([`Structured::wide`]) by both halves alike (not [`Structured::host_wide`]), closed by
+/// `s_cbranch_execz`, whose last EXEC write ANDs EXEC with `v0 < limit` ([`prefix_guard`]).
+pub(super) fn reduction_retire(x: &Parts<'_>) -> Retire {
+    let (p, st) = (x.p, x.st);
+    let mut out = Retire::default();
+    let StageIo::Cs(cs) = &x.native.io else {
+        return out;
+    };
+    if !x.native.wave64 || cs.threads[0] <= 64 || cs.threads[0] % 64 != 0 || cs.threads[1..] != [1, 1] {
+        return out;
+    }
+    let Some(&(_, thread)) = p.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) else {
+        return out;
+    };
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        index[b] = n;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &index);
+    let under = |mut b: usize, d: usize| loop {
+        if b == d {
+            break true;
+        }
+        match idom.get(b) {
+            Some(&up) if up != b && up != usize::MAX => b = up,
+            _ => break false,
+        }
+    };
+    for (h, block) in p.blocks.iter().enumerate() {
+        if !st.wide.contains(&h) || st.host_wide.contains(&h) || st.wave_any.get(h).copied().flatten() != Some(false) {
+            continue;
+        }
+        let (Some(last), Exit::Branch { taken, not_taken }) = (block.insts.last(), block.exit) else {
+            continue;
+        };
+        let same = matches!(st.exits.get(h), Some(&LaneExit::Branch { taken: t, not_taken: n, .. }) if t == taken && n == not_taken);
+        if last.name() != "s_cbranch_execz" || !same || p.blocks[not_taken].preds != [h] {
+            continue;
+        }
+        let Some((limit, exec)) = prefix_guard(block, thread) else {
+            continue;
+        };
+        out.heads.insert(h, limit);
+        let body: Vec<usize> = order.iter().copied().filter(|&b| under(b, not_taken)).collect();
+        if exec_within(p, &body, &exec) {
+            for b in body {
+                out.body.entry(b).or_insert(limit);
+            }
+        }
+    }
+    out
+}
+
+/// The guard `block` ends in: its last EXEC write ANDs EXEC with `v0 < limit` (unsigned) for a
+/// scalar register `limit` (`v_cmp_gt_u32 limit, v0` or `v_cmp_lt_u32 v0, limit` in the block
+/// then `s_and_saveexec_b64` of its result, or the `v_cmpx` of either). The limit and the EXEC
+/// dwords the block leaves.
+fn prefix_guard(block: &crate::ir::Block, thread: Value) -> Option<(Value, Vec<Value>)> {
+    let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let (k, last) = block.insts.iter().enumerate().rev().find(|(_, i)| i.writes.iter().any(|w| is_exec(w.0)))?;
+    let compare = if last.name().starts_with("v_cmpx_") {
+        last
+    } else if last.name() == "s_and_saveexec_b64" {
+        let mask: Vec<Value> = last.reads.iter().filter(|r| !is_exec(r.0)).map(|r| r.1).collect();
+        let compare = block.insts[..k].iter().find(|i| i.writes.iter().any(|w| mask.first() == Some(&w.1)))?;
+        if !mask.iter().all(|v| compare.writes.iter().any(|w| w.1 == *v)) {
+            return None;
+        }
+        compare
+    } else {
+        return None;
+    };
+    let Fields::Valu(v) = &compare.fields else {
+        return None;
+    };
+    if v.sdwa.is_some() || v.dpp.is_some() {
+        return None;
+    }
+    let name = compare.name();
+    let op = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_"))?;
+    let (limit, lane) = match (op, v.src.as_slice()) {
+        ("gt_u32", [a, b]) => (a, b),
+        ("lt_u32", [a, b]) => (b, a),
+        _ => return None,
+    };
+    let (&Operand::Scalar { code, .. }, &Operand::Vector { reg: 0, .. }) = (limit, lane) else {
+        return None;
+    };
+    if code >= crate::ir::VCC || compare.read(Reg::V(0)) != Some(thread) {
+        return None;
+    }
+    let limit = compare.read(Reg::S(code))?;
+    let exec: Vec<Value> = last.writes.iter().filter(|w| is_exec(w.0)).map(|w| w.1).collect();
+    (exec.len() == 2).then_some((limit, exec))
+}
+
+/// Whether EXEC holds no lane outside `start` (the EXEC dwords a guard leaves) anywhere in
+/// `body` (IR blocks in reverse postorder): each EXEC write there ANDs EXEC with something
+/// (`s_and_saveexec_b64`, `v_cmpx`, `s_and_b64` naming EXEC), or combines only masks known to
+/// lie within by an operation that keeps them within (moves, OR, AND, AND-NOT, XOR, selects: a
+/// nested branch's restore of the mask it saved). A join of masks within is within.
+fn exec_within(p: &Program, body: &[usize], start: &[Value]) -> bool {
+    let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let mut within: HashSet<Value> = start.iter().copied().collect();
+    loop {
+        let known = within.len();
+        for &b in body {
+            let block = &p.blocks[b];
+            for phi in &block.phis {
+                if phi.args.iter().all(|a| within.contains(a)) {
+                    within.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                let sop = match &inst.fields {
+                    Fields::Sop { src, .. } => Some(src),
+                    _ => None,
+                };
+                let exec_read: Vec<Value> = inst.reads.iter().filter(|r| is_exec(r.0)).map(|r| r.1).collect();
+                let anded = name == "s_and_saveexec_b64"
+                    || name.starts_with("v_cmpx_")
+                    || name == "s_and_b64" && sop.is_some_and(|s| s.iter().any(|o| matches!(o, Operand::Scalar { code: EXEC, .. })));
+                let ok = if anded {
+                    exec_read.len() == 2 && exec_read.iter().all(|v| within.contains(v))
+                } else {
+                    let base = name.replace("_saveexec", "").replace("_wrexec", "");
+                    matches!(base.as_str(), "s_mov_b64" | "s_or_b64" | "s_and_b64" | "s_andn2_b64" | "s_xor_b64" | "s_cselect_b64")
+                        && sop.is_some_and(|s| !s.is_empty() && s.iter().all(|o| matches!(o, Operand::Scalar { .. })))
+                        && inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).all(|r| within.contains(&r.1))
+                };
+                if ok {
+                    within.extend(inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| w.1));
+                }
+            }
+        }
+        if within.len() == known {
+            break;
+        }
+    }
+    body.iter().all(|&b| {
+        let block = &p.blocks[b];
+        block.phis.iter().all(|phi| !is_exec(phi.reg) || within.contains(&phi.value))
+            && block.insts.iter().all(|i| i.writes.iter().all(|w| !is_exec(w.0) || within.contains(&w.1)))
+    })
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -2488,6 +2692,13 @@ impl<'a> Lower<'a> {
         } else {
             (HashSet::new(), None)
         };
+        // (only where the halves exchange their votes, each its own: the vote's meeting orders
+        // what the guarded body reads)
+        let retire = if pairs.is_some() && exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() && wave_retire_on() {
+            reduction_retire(x)
+        } else {
+            Retire::default()
+        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2648,6 +2859,7 @@ impl<'a> Lower<'a> {
             lds_looped: lds_order.looped.clone(),
             pair_waves,
             pair_base: None,
+            retire,
             flat: None,
             no_barrier,
             fence_only,
@@ -2700,6 +2912,10 @@ impl<'a> Lower<'a> {
             group_sync_blocks: Vec::new(),
             #[cfg(test)]
             pair_spin_meets: 0,
+            #[cfg(test)]
+            retired_votes: 0,
+            #[cfg(test)]
+            retired_meets: 0,
             last_count: None,
             cut_exits: Vec::new(),
         }
@@ -3465,6 +3681,10 @@ impl<'a> Lower<'a> {
             group_sync_blocks: self.group_sync_blocks,
             #[cfg(test)]
             pair_spin_meets: self.pair_spin_meets,
+            #[cfg(test)]
+            retired_votes: self.retired_votes,
+            #[cfg(test)]
+            retired_meets: self.retired_meets,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -6119,7 +6339,48 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
+    /// [`Retire`]: whether this thread's console wave (`upper`: its upper half, threads 32..63 of
+    /// it) has a thread below `limit`. The same in both halves: the limit is a scalar register,
+    /// and the console wave's first thread is `wave_base` with its half's bit cleared.
+    fn reduction_overlap(&mut self, limit: Value, upper: bool) -> Result<V, Why> {
+        let threshold = self.i32_of(limit)?;
+        let base = self.wave_base().ok_or("a console wave's first thread for a prefix guard")?;
+        let c = self.cur;
+        let mask = self.s.m.i32(!63u32);
+        let start = self.s.m.bin(c, Bin::And, base, mask);
+        let first = if upper {
+            let half = self.s.m.i32(32);
+            self.s.m.bin(c, Bin::Or, start, half)
+        } else {
+            start
+        };
+        Ok(self.s.m.cmp(c, pred::IUGT, threshold, first))
+    }
+
+    /// The console's decision of the wave-wide branch closing IR block `b` ([`Self::wave_wide_vote`]).
+    /// At a prefix guard ([`Retire`]) a console wave with no thread below the limit takes the
+    /// branch past the body without its halves voting: both know so alike. Not where the vote's
+    /// meeting is a group barrier, which every thread of the group must reach.
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
+        if let Some(&limit) = self.retire.heads.get(&b)
+            && !self.x.st.host_wide.contains(&b)
+            && !self.group_uniform_meet()
+            && self.all_lanes(b)
+        {
+            let overlaps = self.reduction_overlap(limit, false)?;
+            let guarded = self.begin_guarded(Some(overlaps));
+            let voted = self.wave_wide_vote(b, when)?;
+            let empty = self.s.m.bool(true);
+            #[cfg(test)]
+            {
+                self.retired_votes += 1;
+            }
+            return Ok(self.end_guarded(guarded, &[(voted, empty)])[0]);
+        }
+        self.wave_wide_vote(b, when)
+    }
+
+    fn wave_wide_vote(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
         if self.x.st.host_wide.contains(&b) {
@@ -7407,6 +7668,21 @@ impl<'a> Lower<'a> {
                         self.cur = self.order_waves(self.cur, self.reached_by_group());
                     }
                     self.lds_run = Some(write);
+                } else if let Some(&limit) = self.retire.body.get(&self.cur_ir)
+                    && !self.group_uniform_meet()
+                {
+                    // In a prefix guard's body ([`Retire`]): the halves meet only while the upper
+                    // one has a lane below the limit; the LDS fence stays either way.
+                    let both = self.reduction_overlap(limit, true).map_err(|why| unsupported(offset, why))?;
+                    let guarded = self.begin_guarded(Some(both));
+                    self.meet();
+                    self.end_guarded(guarded, &[]);
+                    let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                    #[cfg(test)]
+                    {
+                        self.retired_meets += 1;
+                    }
                 } else {
                     self.meet();
                 }

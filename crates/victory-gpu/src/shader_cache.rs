@@ -104,6 +104,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_WIDE_REFUSED",
             // Per-wave meets for the programs the profile names (`meet_lowering`).
             "VICTORY_MEET_LOWERING",
+            // Whether console waves skip a prefix guard's meetings where neither half has a lane.
+            "VICTORY_WAVE_RETIRE",
             "VICTORY_INT_NATIVE",
             "VICTORY_HEAP_VIEW_ADDRESSES",
             "VICTORY_LDS_UNBOUNDED",
