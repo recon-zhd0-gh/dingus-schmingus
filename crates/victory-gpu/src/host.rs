@@ -1264,6 +1264,33 @@ fn small_card_headroom() -> u64 {
     }) << 20
 }
 
+/// A system budget above this (cards of 16 GB or more) leaves
+/// [`large_card_headroom`] free so DXGI / WDDM does not thrash over PCIe at
+/// 95%+ VRAM occupancy while still giving the texture queue >12 GiB.
+const LARGE_CARD_BUDGET: u64 = 13_000 << 20;
+
+/// Default headroom reserved on 16 GB+ cards (3200 MiB; override with
+/// `VICTORY_LARGE_CARD_HEADROOM_MB=<n>`, 0: none).
+const DEFAULT_LARGE_CARD_HEADROOM_MB: u64 = 3200;
+
+fn large_card_headroom() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_LARGE_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_LARGE_CARD_HEADROOM_MB)
+            .min(4096)
+    }) << 20
+}
+
+fn apply_large_card_headroom(budget: u64, headroom: u64) -> u64 {
+    if budget <= LARGE_CARD_BUDGET || headroom == 0 {
+        return budget;
+    }
+    budget.saturating_sub(headroom).max(11_264 << 20).min(budget)
+}
+
 /// The budget planned with, before frame generation's share and DLSS's steps: a given `cap`
 /// wins; else a `system` budget of a small card ([`SMALL_CARD_BUDGET`]) is taken `headroom`
 /// lower, never under [`MIN_PLANNED_BUDGET`] (nor over `system`).
@@ -1852,6 +1879,16 @@ mod tests {
         assert_eq!(planned_budget(2300 * MIB, None, headroom), 2048 * MIB);
         assert_eq!(planned_budget(1500 * MIB, None, headroom), 1500 * MIB);
         assert_eq!(planned_budget(0, None, headroom), 0);
+    }
+
+    #[test]
+    fn large_card_headroom_reserves_only_above_threshold() {
+        use super::{DEFAULT_LARGE_CARD_HEADROOM_MB, apply_large_card_headroom};
+        const MIB: u64 = 1 << 20;
+        let hr = DEFAULT_LARGE_CARD_HEADROOM_MB * MIB;
+        assert_eq!(apply_large_card_headroom(11_000 * MIB, hr), 11_000 * MIB);
+        assert_eq!(apply_large_card_headroom(14_800 * MIB, hr), (14_800 - 3200) * MIB);
+        assert_eq!(apply_large_card_headroom(14_800 * MIB, 0), 14_800 * MIB);
     }
 
     /// The retirement watermark reads `QUEUED` before `STARTED`: a submit
@@ -13922,11 +13959,12 @@ impl Host {
         let budget = match cap {
             Some(_) => planned,
             None => {
+                let planned = apply_large_card_headroom(planned, large_card_headroom());
                 if planned < own.Budget {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::info!(
-                            "a card of 8 GB or less: {} MB of the system's {} MB budget are left free (VICTORY_SMALL_CARD_HEADROOM_MB=0: none; VICTORY_VRAM_BUDGET_MB sets the budget itself)",
+                            "video memory headroom: {} MB of the system's {} MB budget are left free (VICTORY_VRAM_BUDGET_MB sets the budget itself)",
                             (own.Budget - planned) >> 20,
                             own.Budget >> 20
                         );

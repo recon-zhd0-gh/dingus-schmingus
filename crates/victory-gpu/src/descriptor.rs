@@ -1418,14 +1418,19 @@ const fn fast_map<K, V>() -> FastMap<K, V> {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry,
 /// or a new shape while the shapes share this lock) and a released resource
-/// take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: fast_map(),
-    by_resource: fast_map(),
-    free: Vec::new(),
-    shapes: ViewShapes::new(),
-});
+/// take it alone. With `VICTORY_VIEWS_SHARDED` (on unless `0`) a reader takes
+/// a lock of its thread's own (`crate::listcpu::ReadMostly`).
+static VIEWS: crate::listcpu::ReadMostly<Views> = crate::listcpu::ReadMostly::new(
+    Views {
+        list: Vec::new(),
+        index: fast_map(),
+        by_resource: fast_map(),
+        free: Vec::new(),
+        shapes: ViewShapes::new(),
+    },
+    crate::listcpu::views_sharded,
+    0,
+);
 
 /// The shapes of views of placed memory under a lock of their own
 /// ([`views_split`]): every placed view a draw reads, and every one the
@@ -1766,30 +1771,24 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    match VIEWS.try_read() {
-        Ok(views) => views,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-            waited(1, started);
-            views
-        }
+fn views_read() -> crate::listcpu::ReadGuard<'static, Views> {
+    if let Some(views) = VIEWS.try_read() {
+        return views;
     }
+    let started = std::time::Instant::now();
+    let views = VIEWS.read();
+    waited(1, started);
+    views
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    match VIEWS.try_write() {
-        Ok(views) => views,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-            waited(1, started);
-            views
-        }
+fn views_write() -> crate::listcpu::WriteGuard<'static, Views> {
+    if let Some(views) = VIEWS.try_write() {
+        return views;
     }
+    let started = std::time::Instant::now();
+    let views = VIEWS.write();
+    waited(1, started);
+    views
 }
 
 /// Waits for the shapes' own lock count as waits for the views table's.
@@ -2945,7 +2944,7 @@ mod tests {
             View::Placed(_, r, _) => *r == kept,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
+        let entries = || VIEWS.read().list.iter().filter(|(v, _)| mine(v)).count();
         let shapes = || with_shapes(|shapes| shapes.shapes.iter().filter(|s| s.1 == kept).count());
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;

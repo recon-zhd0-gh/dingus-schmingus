@@ -83,8 +83,9 @@ static ARRIVALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const PC_BLOCK: u64 = 16 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
+/// The same while the card has room ([`room`]): keep a modest reserve
+/// without hoarding gigabytes of idle VRAM blocks.
+const SPARE_KEPT: usize = 16;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -133,10 +134,9 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
-/// Milliseconds until a piece given back is recycled (short enough that
-/// recently released blocks reuse quickly across submissions without bloating
-/// texture pool block count).
-const REST: u64 = 500;
+/// Milliseconds until a piece given back is recycled (safe >30-frame margin
+/// while reclaiming freed blocks more than twice as fast as 2500 ms).
+const REST: u64 = 1200;
 
 fn now() -> u64 {
     crate::host::now_ms()
