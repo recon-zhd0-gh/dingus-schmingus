@@ -7134,6 +7134,23 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // A view the title placed, in another format, in the memory of a
+            // texture the host writes: of that texture's own host copy, in
+            // the view's format, where the host reads one texture in two
+            // (`crate::resource::alias_view`). The draw then reads the
+            // texture where it is; else its texels are copied into a host
+            // copy of the view's own at every read (`crate::texture::alias`).
+            if let Some(words) = desc
+                && let Some(source) = crate::resource::alias_view(resource, words[0])
+            {
+                let mut view = srv_desc(words);
+                // (No format named: the view's own texture's, not the one
+                // the host writes this one in.)
+                view.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                // SAFETY: a live texture and a slot of our heap.
+                unsafe { device.CreateShaderResourceView(&source.texture, Some(&view), at) };
+                return Some(Some(source.texture.clone()));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -10589,6 +10606,62 @@ mod bake_flip_tests {
         }
 
         purge_pending_for_heap(other);
+    }
+
+    /// With `VICTORY_ALIAS_VIEW=1` on a host that reads one texture in two
+    /// formats: the slot of an R9G9B9E5 view placed in the memory of an
+    /// R32_UINT texture the host writes is a view of that texture's own host
+    /// copy, the view's texture is noted as shown through it, and it is so
+    /// no longer once that texture is gone. (Run with the variable set, on a
+    /// real device; without either it checks nothing.) After coolfox
+    /// c7772ff4c6, with the written texture made at the address as the
+    /// title's placed unordered texture (this tree does not mirror placed
+    /// unordered views).
+    #[test]
+    fn a_view_placed_in_a_written_texture_is_a_view_of_that_texture() {
+        use windows::core::Interface;
+
+        let Some(_) = host() else {
+            return; // no host GPU
+        };
+        if !crate::resource::alias_views() {
+            println!("not checked: VICTORY_ALIAS_VIEW is not 1, or the host reads a texture in its own format only");
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        println!("checked: the host reads a texture in a second format");
+        // 16x16, one level, at an address no test and no title uses: the
+        // texture the host writes (R32_UINT, unordered access) and the view's
+        // own (R9G9B9E5, filled by the title).
+        let at = 0x7fed_3000_0000u64;
+        let r32 = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 42, 1, 0, 0, 0x4, 0];
+        let rgb9e5 = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 67, 1, 0, 0, 0, 0];
+        let written_obj = crate::resource::texture_at(at, &r32).expect("the texture the host writes");
+        let written = crate::resource::host_resource(written_obj).expect("its host copy");
+
+        let mut srv_words = [0u32; 16];
+        (srv_words[0], srv_words[1], srv_words[2], srv_words[5]) = (67, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 1);
+        (srv_words[10], srv_words[11]) = (at as u32, (at >> 32) as u32);
+        let srv_placed = View::Placed(false, rgb9e5, srv_words);
+        let Some(View::Shader(srv_obj, _)) = placed_texture(&srv_placed) else {
+            panic!("expected placed SRV texture");
+        };
+        let srv_obj = srv_obj as crate::object::This;
+        let shown = make(&srv_placed, heap.cpu(2)).flatten().expect("a view of the written texture");
+        assert_eq!(shown.as_raw(), written.as_raw(), "the slot shows the texture the host writes");
+        assert!(crate::resource::alias_through(srv_obj, written_obj));
+        // A draw that reads it brings that texture to a read state: no copy.
+        let list = host().unwrap().new_list().unwrap();
+        crate::list::ensure_state(&list, written_obj, 0x40 | 0x80);
+        list.close();
+        host().unwrap().execute(&[&list]);
+        // SAFETY: plain device query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+        // Nothing the host writes there any more: its own host copy again.
+        crate::resource::alias_gone(srv_obj);
+        assert!(!crate::resource::alias_through(srv_obj, written_obj));
     }
 }
 
