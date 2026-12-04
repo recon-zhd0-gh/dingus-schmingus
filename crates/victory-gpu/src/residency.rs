@@ -685,6 +685,19 @@ mod tests {
         assert_eq!(commit_left(u64::MAX, GIB), u64::MAX);
     }
 
+    /// A 32 GB PC with a small initial system-managed pagefile: 4075 MiB left under the limit of
+    /// the moment, 8.1 GB of RAM free. Counted alone, that is under the 4 GiB line and the layer
+    /// would hold back for good; with what the pagefile may still grow by it is not pressured.
+    #[test]
+    fn a_small_initial_pagefile_is_not_pressure_while_it_can_grow() {
+        let (physical, now, growth) = (8100 * MIB, 4075 * MIB, 8 * GIB);
+        assert!(commit_left(now, growth) > 4 * GIB);
+        assert!(!next_pressure(false, physical, commit_left(now, growth)));
+        // `VICTORY_COMMIT_GROWTH=0` (or a pagefile at its largest): the limit of the moment alone.
+        assert_eq!(commit_left(now, 0), now);
+        assert!(next_pressure(false, physical, commit_left(now, 0)));
+    }
+
     #[test]
     fn shared_memory_pressure_has_a_gap_and_a_critical_level() {
         let budget = 12 * GIB;
