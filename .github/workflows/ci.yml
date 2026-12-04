@@ -24,6 +24,9 @@ jobs:
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # An explicit build: the workspace builds without any game file (tests that need one skip themselves).
+      - name: Build
+        run: cargo build --workspace --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
