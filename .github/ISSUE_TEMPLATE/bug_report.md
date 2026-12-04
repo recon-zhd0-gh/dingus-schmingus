@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: A fault, crash or slowdown in foxhound
+about: A fault, crash or slowdown in dingus-schmingus
 ---
 
 <!--
@@ -11,7 +11,7 @@ Before you post:
   Posts that name download sites, release groups or link to game files are deleted.
 -->
 
-**foxhound version:**
+**Commit** (`git rev-parse --short HEAD`, or the version line in the log):
 
 **GPU / CPU / RAM / Windows:**
 
