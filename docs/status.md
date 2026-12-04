@@ -31,7 +31,7 @@ What is known to be wrong:
   (launcher: "Dark areas"). Reflections on water show the sky only.
 - **First run:** each pipeline is compiled by the driver the first time it is drawn: for about a minute per new
   scene the picture runs at a few frames a second and objects are missing. Once per scene. After an update of
-  foxhound or of the graphics driver, or from a new folder, the driver compiles them all again on the loading
+  the layer or of the graphics driver, or from a new folder, the driver compiles them all again on the loading
   screen (16 minutes for 88,604 pipelines here; "Skip" starts without waiting).
 - **Start:** the picture stands still for 1 to 2 s at the first 3D frame, and the first frames can be too dark.
 - **Reported, not reproduced here:** all-white frames with only the HUD, objects that show or vanish for an
@@ -50,13 +50,12 @@ What is known to be wrong:
 - Long play is tested less than the first hour. Frame-generation tools that work on the window from outside
   (Lossless Scaling) see uneven frame times.
 
-Still open: dark patches on some surfaces; 8 GB cards run short of memory (issue #68); in dense frames the frame
+Still open: dark patches on some surfaces; 8 GB cards run short of memory (reported by testers); in dense frames the frame
 rate drops into the mid 20s on a 12 GB card.
 
 ## Recent changes
 
-Each release's notes ([Releases](https://github.com/readmet3xt-lab/foxhound/releases)) give the details and
-measurements. In short, since the first public build:
+There are no releases yet: this page and the commit history carry the details and measurements. In short, since the first public build:
 
 - **Shader translation:** four kinds of the console's float instructions (max, min, median of three and the
   "0 times anything is 0" multiply) are written as the card's own instructions where they give the console's
