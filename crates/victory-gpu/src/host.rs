@@ -14159,7 +14159,7 @@ impl Host {
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
-        // Placed in a pooled heap (`VICTORY_BUFFER_POOL=1`).
+        // Placed in a pooled heap (on unless `VICTORY_BUFFER_POOL=0`).
         if let Some(made) = crate::pooled::alloc_pooled_shared(self, size) {
             return Some(made);
         }
@@ -14306,7 +14306,7 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        // Placed in a pooled heap (`VICTORY_BUFFER_POOL=1`).
+        // Placed in a pooled heap (on unless `VICTORY_BUFFER_POOL=0`).
         if let Some(made) = crate::pooled::alloc_pooled_card(self, size) {
             return Some(made);
         }
