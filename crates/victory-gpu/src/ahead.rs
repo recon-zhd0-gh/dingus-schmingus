@@ -46,9 +46,14 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
-    })
+    *N.get_or_init(|| parse_ahead(std::env::var("VICTORY_BUFFERS_AHEAD").ok().as_deref()))
+}
+
+/// The number of buffers made ahead: what the environment says, defaulted and
+/// clamped. `0` is the bypass: [`first`] returns it, and [`shared`], [`card`] and
+/// [`start`] each return before any pool interaction when it does.
+fn parse_ahead(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
 }
 
 /// Starts the thread that makes the buffers, once. Called when the first title buffer of any
@@ -222,5 +227,18 @@ mod pressure_tests {
         assert_eq!(shared_trim_len(1024, true, false), SHARED_PRESSURE_FLOOR);
         assert_eq!(shared_trim_len(32, true, false), 32);
         assert_eq!(shared_trim_len(1024, false, true), 0);
+    }
+
+    /// `VICTORY_BUFFERS_AHEAD=0` parses to the bypass value: `first()` returns 0, and
+    /// `shared()`, `card()` and `start()` short-circuit on it before any pool
+    /// interaction, every buffer then made when it is asked for.
+    #[test]
+    fn the_zero_setting_is_the_bypass() {
+        assert_eq!(parse_ahead(Some("0")), 0);
+        assert_eq!(parse_ahead(Some(" 0 ")), 0);
+        assert_eq!(parse_ahead(None), 4096);
+        assert_eq!(parse_ahead(Some("junk")), 4096);
+        assert_eq!(parse_ahead(Some("99999")), 16384);
+        assert_ne!(parse_ahead(Some("1")), 0);
     }
 }
