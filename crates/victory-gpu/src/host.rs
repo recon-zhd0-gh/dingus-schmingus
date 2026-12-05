@@ -1924,6 +1924,61 @@ mod tests {
         assert_eq!(super::current_started_with(|| 1, || u64::MAX), u64::MAX);
     }
 
+    /// [`late_fence_in`]: only a signal of the fence itself, at its value or
+    /// above, meets the wait; an empty line meets nothing.
+    #[test]
+    fn only_the_fence_signals_already_sent_meet_a_wait() {
+        use super::{Late, late_fence_in};
+        assert!(!late_fence_in(&[], 7, 1), "an empty line meets nothing");
+        let line = [Late::Signal(7, 1), Late::Signal(8, 5)];
+        assert!(late_fence_in(&line, 7, 1));
+        assert!(late_fence_in(&line, 7, 0), "a signal above the value meets it");
+        assert!(!late_fence_in(&line, 7, 2), "a signal below the value does not");
+        assert!(!late_fence_in(&line, 9, 0), "another fence's signal does not");
+    }
+
+    /// [`late_fence_met`] gives what the switch, [`late`] and the line give:
+    /// false while either of them is off, and the scan's answer with all on;
+    /// and never for another fence or a value above the signal's.
+    #[test]
+    fn late_fence_met_follows_the_switch_and_the_line() {
+        super::line_signal_for_test(4242, 7);
+        let met = super::late_fence_met(4242, 7);
+        let scan = {
+            let line = super::line();
+            super::late_fence_in(&line.line, 4242, 7)
+        };
+        assert_eq!(met, scan && super::late_fence_on() && super::late());
+        assert!(!super::late_fence_met(4343, 0), "another fence is not met by it");
+        assert!(!super::late_fence_met(4242, 8), "a value above the signal's is not met by it");
+        super::line_signals_clear_for_test(4242);
+    }
+
+    /// Scanning the line beside pushes and takes of signals does not panic
+    /// and leaves it as it was (the line's mutex).
+    #[test]
+    fn the_line_is_scanned_beside_signals_without_panic() {
+        let scanner = std::thread::spawn(|| {
+            for v in 0..100 {
+                super::late_fence_met(1, v);
+                let line = super::line();
+                super::late_fence_in(&line.line, 1, v);
+            }
+        });
+        let pusher = std::thread::spawn(|| {
+            for v in 0..100 {
+                super::line_signal_for_test(1, v);
+                let mut line = super::line();
+                line.line.retain(|item| !matches!(item, super::Late::Signal(1, _)));
+            }
+        });
+        scanner.join().unwrap();
+        pusher.join().unwrap();
+        super::line_signals_clear_for_test(1);
+        let line = super::line();
+        assert!(line.line.is_empty());
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -5046,6 +5101,50 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+/// The `VICTORY_LATE_FENCE=1` switch, read once: a queue's wait for a fence
+/// counts as met by a signal already sent to the card, instead of standing
+/// until the card has run it ([`late_fence_met`]).
+fn late_fence_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_FENCE").is_some_and(|v| v == "1"))
+}
+
+/// Whether any of the line's entries is a signal of `fence` reaching
+/// `value`. Signals pushed behind a settle under way count: with the relay
+/// the worker lands them in order, so such a signal still runs after the
+/// flights before it, and a wait for it may go behind them on the one host
+/// queue.
+fn late_fence_in(items: &[Late], fence: usize, value: u64) -> bool {
+    items.iter().any(|item| matches!(item, Late::Signal(f, v) if *f == fence && *v >= value))
+}
+
+/// Whether `fence` will reach `value` once the flights already sent to the
+/// host queue have run (`VICTORY_LATE_FENCE=1`). On a single FIFO host queue,
+/// a waiting queue can submit right behind the in-flight signal without
+/// stalling the sender thread for the GPU to drain.
+pub(crate) fn late_fence_met(fence: usize, value: u64) -> bool {
+    if !late_fence_on() || !late() {
+        // (Off by default; and without [`late`] a signal is set at once, so
+        // none stands in the line to be met by.)
+        return false;
+    }
+    let line = line();
+    late_fence_in(&line.line, fence, value)
+}
+
+/// (Tests:) puts a signal in the line, as [`late_signal`] would, for a wait
+/// met by it to be tested without the card.
+#[cfg(test)]
+pub(crate) fn line_signal_for_test(fence: usize, value: u64) {
+    line().line.push(Late::Signal(fence, value));
+}
+
+/// (Tests:) takes the signals of `fence` out of the line again.
+#[cfg(test)]
+pub(crate) fn line_signals_clear_for_test(fence: usize) {
+    line().line.retain(|item| !matches!(item, Late::Signal(f, _) if *f == fence));
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
