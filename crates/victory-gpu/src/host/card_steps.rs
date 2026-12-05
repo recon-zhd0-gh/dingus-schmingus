@@ -829,7 +829,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let lists = does_of(&written, runs);
     let (does, steps) = (&lists.does, &lists.steps);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    if plan(does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -1313,7 +1313,7 @@ impl Host {
         }
         let by_source = placed_reads() && read_behind_placed(does, written) > 0;
         if mode != PlacedWait::Off {
-            let read = placed_read_ranges(&does, written);
+            let read = placed_read_ranges(does, written);
             if !read.is_empty() {
                 if mode == PlacedWait::Refuse {
                     return Err(PLACED_READER);
@@ -1322,7 +1322,7 @@ impl Host {
                 why_wait.get_or_insert(PLACED_READER);
             }
         }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        let chosen = plan(does, stage(), placed_order() || by_source, &mut None)?;
         if chosen.is_empty() {
             // (Nothing for the card: the submission waits as without its steps, which covers the
             // copies at their place.)
@@ -1389,7 +1389,7 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    if elsewhere(does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {
