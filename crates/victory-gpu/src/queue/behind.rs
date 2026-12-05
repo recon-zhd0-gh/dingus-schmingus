@@ -583,7 +583,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => {
+                crate::fence::completed(fence as This) >= value || crate::host::late_fence_met(fence, value)
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -623,7 +625,10 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                if crate::fence::completed(fence as This) < value
+                    && !crate::host::late_fence_met(fence, value)
+                    && !signals.iter().any(|&(f, v)| f == fence && v >= value)
+                {
                     return Err(next);
                 }
             }
@@ -1350,5 +1355,29 @@ mod tests {
         // A third present: the one ahead is not the title's last but one.
         lane.push(1, [T::Present("three", log.clone())]);
         assert!(!released(5));
+    }
+
+    /// A wait of the line is met by a signal of its fence already sent to
+    /// the card, with `VICTORY_LATE_FENCE=1` (`host::late_fence_met`), and
+    /// folds into a joined submission behind it; another fence's signal or
+    /// one below the value meets neither, with the switch on or off.
+    #[test]
+    fn waits_fold_behind_signals_already_sent() {
+        let f = fence();
+        let g = fence();
+        crate::host::line_signal_for_test(f, 1);
+        // What the line and the switch say about this wait: met() gives it
+        // whether or not they do.
+        let late = crate::host::late_fence_met(f, 1);
+        assert_eq!(<Job as Work>::met(&Ask::Wait(f, 1)), late);
+        // It folds into a submission only with joins on and the switch so.
+        let mut job = Job::Run(1, Vec::new(), Vec::new());
+        assert_eq!(job.take_along(Job::Wait(f, 1)).is_ok(), late && crate::host::joins().0 >= 2);
+        // Another fence's signal, or one below the value, meets nothing.
+        assert!(!<Job as Work>::met(&Ask::Wait(g, 1)));
+        assert!(!<Job as Work>::met(&Ask::Wait(f, 2)));
+        let mut job = Job::Run(1, Vec::new(), Vec::new());
+        assert!(job.take_along(Job::Wait(f, 2)).is_err());
+        crate::host::line_signals_clear_for_test(f);
     }
 }
