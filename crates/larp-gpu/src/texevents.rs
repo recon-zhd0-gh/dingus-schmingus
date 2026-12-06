@@ -467,6 +467,27 @@ unsafe impl Send for Hosted {}
 // SAFETY: as above.
 unsafe impl Sync for Hosted {}
 
+/// A described texture that is never made, for tests that need a [`Hosted`]
+/// to exist without a card (`crate::mips`' store tests count and drop its
+/// entries without reading or placing one): no D3D12 object behind it.
+#[cfg(test)]
+pub(crate) fn test_hosted() -> Arc<Hosted> {
+    Arc::new(Hosted {
+        desc: Default::default(),
+        title: [0; 14],
+        made: OnceLock::new(),
+        kind: MIP_HANDLE,
+        ready: AtomicBool::new(false),
+        sent: AtomicU64::new(0),
+        queued: Default::default(),
+        left: Default::default(),
+        entries: Default::default(),
+        rest: SHADER_READ,
+        #[cfg(feature = "diagnostics")]
+        present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+    })
+}
+
 /// Host textures of the registry alive, and their bytes; made and retired
 /// by event kind (and those of mip handles), since the start.
 static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
