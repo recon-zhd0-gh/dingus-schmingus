@@ -22,7 +22,15 @@ struct Run {
     sampled: Option<Instant>,
     frames: Recorder,
     vram_peak: u64,
+    /// The peak private working set — the resident host-RAM footprint —
+    /// the figure the host RAM gate checks in [`finish`].
     ram_peak: u64,
+    /// The peak, sum and sample count of the process's private commit
+    /// (`PagefileUsage`), polled with the memory figures at 1 Hz; printed
+    /// for the record, not gated — see [`finish`].
+    ram_commit_peak: u64,
+    ram_commit_sum: u64,
+    ram_commit_samples: u64,
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -60,6 +68,11 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
             let (vram, ram) = memory();
             r.vram_peak = r.vram_peak.max(vram);
             r.ram_peak = r.ram_peak.max(ram);
+            let commit = crate::host::private_bytes();
+            r.ram_commit_peak = r.ram_commit_peak.max(commit);
+            r.ram_commit_sum = r.ram_commit_sum.saturating_add(commit);
+            r.ram_commit_samples += 1;
+            crate::host_mem_budget::sample(commit);
         }
     });
 }
@@ -164,7 +177,7 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             Err(e) => tracing::warn!(error = %e, "benchmark: no screenshot"),
         }
     }
-    with(|r| {
+    let gate_failed = with(|r| {
         text.push_str(&format!("route={}\n", bench::route().as_str()));
         if let Some(interval) = bench::env_var("LARP_FRAME_INTERVAL_MS", "VICTORY_FRAME_INTERVAL_MS")
         {
@@ -206,12 +219,34 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             gb(r.vram_peak),
             gb(r.ram_peak)
         ));
+        // The host RAM gate: the run fails when its peak private WORKING
+        // SET — the resident host-RAM footprint `ram_gb` reports — passes
+        // the ceiling (`crate::host_mem_budget`). The private commit
+        // (`PagefileUsage`, printed above for the record) is not gated: a
+        // D3D12 title commits around twice its working set, the driver's
+        // and runtime's address-space commitment for GPU resources that no
+        // host-RAM ladder gives back, so gating the commit would fail every
+        // healthy run.
+        let commit_peak = r.ram_commit_peak.max(crate::host_mem_budget::peak());
+        let commit_avg = r
+            .ram_commit_sum
+            .checked_div(r.ram_commit_samples)
+            .unwrap_or_else(crate::host_mem_budget::average);
+        let (shed_events, shed_bytes) = crate::host_mem_budget::totals();
+        let over = larp_core::bench::gate(r.ram_peak, crate::host_mem_budget::ceiling());
+        text.push_str(&format!(
+            "ram_commit_peak_gb={:.2}\nram_commit_avg_gb={:.2}\nram_gate={}\nshed_events={shed_events}\nshed_bytes={shed_bytes}\n",
+            gb(commit_peak),
+            gb(commit_avg),
+            if over.is_ok() { "pass" } else { "fail" },
+        ));
+        over.is_err()
     });
     if let Err(e) = std::fs::write(folder.join("bench_stats.txt"), text) {
         tracing::warn!(error = %e, "benchmark: figures not written");
     }
     tracing::info!(folder = %folder.display(), "benchmark: done, closing");
-    std::process::exit(0);
+    std::process::exit(if gate_failed { 1 } else { 0 });
 }
 
 /// Saves a readback buffer as an 8-bit RGB PNG.

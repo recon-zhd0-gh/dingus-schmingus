@@ -183,6 +183,10 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(next_spares);
+    // The host's memory budget's ladder rides the same per-frame look
+    // (`crate::host_mem_budget::tick`): throttled, idle it costs one
+    // comparison; over its target it sheds on this (presenting) thread.
+    crate::host_mem_budget::tick();
     (figures, heaps)
 }
 
