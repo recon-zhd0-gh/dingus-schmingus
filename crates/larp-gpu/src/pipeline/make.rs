@@ -983,6 +983,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         static LISTED: std::sync::Once = std::sync::Once::new();
         LISTED.call_once(listed);
         queue(&p);
+    } else if p.computes() {
+        // Compute pipelines are few (~200-500) and expensive (~3 s each serially),
+        // so compile/load them in parallel on background workers during load screens
+        // without blocking menu input or pre-queueing 60k graphics pipelines.
+        queue(&p);
     }
     p
 }
