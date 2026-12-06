@@ -17,6 +17,16 @@ All notable changes to `dingus-schmingus` are documented here. The format follow
   - Uncapped/custom frame clock override (`LARP_FRAME_INTERVAL_MS=0` in `larp-gpu/src/frame.rs`).
   - Rich frame-time metrics (`p95`, `p99`, `p99.9`, `0.1% low`, worst frame, `>50 ms` / `>100 ms` stutter counts) in `bench_stats.txt` plus per-frame `frametimes.csv` export.
 - **`[profile.dist]`** (`lto = "fat"`, `codegen-units = 1`) for published builds.
+- **Phase 2 Wave 1 — Stability, VRAM & RAM Footprint:**
+  - Bypassed in-game TAA when an external upscaler (DLSS/FSR) is active (`gamingwithhomie/larp@b76c36ced`) and enabled previously-drawn graphics PSO residency with a 4 GiB Windows commit guard (`0ef11a7f9`).
+  - Nullified element-based buffer views ending past 4 GiB on devices without `ID3D12Device15` (`iceboerg00/larp-amd@05e41403b`), preventing D3D12 Device Removal crashes on Windows.
+  - Added D3D12MA dynamic spare-block shedding with 256 MiB hysteresis and 12 GB alias-pool sharing (`Androtim/MiniVI@d7114b987`).
+  - Added bounded host RAM reclamation across command allocators (`MAX_FREE_ALLOCATORS = 32`), idle staging arenas, shadow snapshot pools, `CARDED` weak-ref pruning, aux lists, `poolheap::reclaim_stale`, `rt::prune_live`, and `watch::trim_found` (`Androtim/MiniVI@0e87696b9`, `59d598bde`, `8e223f790`).
+  - Added HW RT scratch UAV barriers and immutable BLAS sharing (`Androtim/MiniVI@59d598bde`).
+- **Phase 2 Wave 2 — CPU Offload & 1%-Low Stutter Reduction:**
+  - Offloaded APU Opus decoding and DSP reverb/convolution to dedicated worker threads with DSP gain fix (`Androtim/MiniVI@311246387`).
+  - Added duplicate/subsumed global barrier pruning (`barriers::dedup_kept`, `Androtim/MiniVI@cb935e10c`), unstamped `slotfree` queue cursor, and `xasync::PoolState` + shared `Timer` (`Androtim/MiniVI@8e223f790`).
+  - Upgraded lazy benchmark mode to pre-queue compute pipelines and previously-drawn graphics PSOs in parallel during load screens without blocking menu input.
 - **CI & Mirror workflows:** Added `cargo xtask policy` and `cargo clippy -- -D warnings` gates to CI and configured opt-in Codeberg mirroring for `recon-zhd0-gh/dingus-schmingus`.
 
 ## [0.8.3] - 2026-12-05 (`v1-foxhound-archive`)
