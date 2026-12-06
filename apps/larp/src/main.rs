@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod recomp_sync;
 mod run;
 mod shader;
 mod subrender;
