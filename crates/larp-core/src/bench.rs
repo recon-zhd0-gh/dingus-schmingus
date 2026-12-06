@@ -252,6 +252,54 @@ pub struct Summary {
     pub highest: f64,
 }
 
+/// The host RAM gate over a run's peak private commit: `Ok(())` where the
+/// peak is at or under `ceiling` (equality passes), `Err` with the bytes
+/// over it. Dependency-free, so it is unit-testable with synthetic traces.
+pub fn gate(peak_commit: u64, ceiling: u64) -> Result<(), u64> {
+    if peak_commit <= ceiling {
+        Ok(())
+    } else {
+        Err(peak_commit - ceiling)
+    }
+}
+
+/// The host RAM gate: the ceiling on a run's peak private commit and the
+/// samples that fed it, with the check the benchmark's summary path runs
+/// ([`gate`]). Where [`Recorder`] holds the frame figures, this holds the
+/// memory figures; the run fails when its peak commit passes the ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemGate {
+    /// The ceiling in bytes.
+    pub ceiling: u64,
+    peak: u64,
+    sum: u64,
+    samples: u64,
+}
+
+impl MemGate {
+    /// A gate with a `ceiling` and no samples yet.
+    pub fn new(ceiling: u64) -> Self {
+        Self { ceiling, peak: 0, sum: 0, samples: 0 }
+    }
+
+    /// Records one private-commit sample.
+    pub fn sample(&mut self, commit: u64) {
+        self.peak = self.peak.max(commit);
+        self.sum = self.sum.saturating_add(commit);
+        self.samples += 1;
+    }
+
+    /// The mean of the samples recorded; 0 with none.
+    pub fn average(&self) -> u64 {
+        self.sum.checked_div(self.samples).unwrap_or(0)
+    }
+
+    /// The gate's check over the peak recorded ([`gate`]).
+    pub fn check(&self) -> Result<(), u64> {
+        gate(self.peak, self.ceiling)
+    }
+}
+
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let idx = ((sorted.len() as f64 * p) as usize).min(sorted.len() - 1);
     sorted[idx]
@@ -393,6 +441,29 @@ mod tests {
         assert!(route_keys(Route::Orbit, 29.6).is_empty());
         assert!(!synthetic_gamepad_a_at(29.6));
         assert!(!synthetic_gamepad_a_at(61.0));
+    }
+
+    #[test]
+    fn gate_fails_over_ceiling() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let ceiling = 10 * gib + 512 * mib; // 10.5 GiB
+        // A trace peaking at 10.6 GiB fails the gate by its excess ...
+        let peak = 10 * gib + 614 * mib;
+        assert_eq!(gate(peak, ceiling), Err(peak - ceiling));
+        // ... 10.4 GiB passes ...
+        assert_eq!(gate(10 * gib + 410 * mib, ceiling), Ok(()));
+        // ... and boundary equality passes.
+        assert_eq!(gate(ceiling, ceiling), Ok(()));
+        // The average is computed correctly from the samples.
+        let mut g = MemGate::new(ceiling);
+        assert_eq!(g.average(), 0);
+        assert_eq!(g.check(), Ok(()));
+        g.sample(9 * gib);
+        g.sample(11 * gib);
+        g.sample(10 * gib);
+        assert_eq!(g.average(), (9 * gib + 11 * gib + 10 * gib) / 3);
+        assert_eq!(g.check(), Err(11 * gib - ceiling));
     }
 
     #[test]
