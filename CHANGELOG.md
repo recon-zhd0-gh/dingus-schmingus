@@ -3,7 +3,7 @@
 All notable changes to `dingus-schmingus` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.0.0-alpha.1] - Unreleased (`v2-foundation`)
+## [2.0.0-alpha.1] - 2026-12-06
 
 ### Changed
 - **v2 Foundation (GPL-3.0-or-later):** Rebased the compatibility layer onto the upstream `gamingwithhomie/larp` (`19aaf0c2c`) architecture (D3D12 Memory Allocator, lock-free `RangeSet`, AVX2 shadow diffing, staged-view reaper, DirectStorage scratch reuse, DRED diagnostics, `larp-tracy` profiling, HLSL replacement pipeline) while preserving full `v1-foxhound-archive` (`867e9516e`) history.

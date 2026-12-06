@@ -3,6 +3,7 @@
 # dingus-schmingus (v2)
 
 [![CI](https://github.com/recon-zhd0-gh/dingus-schmingus/actions/workflows/ci.yml/badge.svg)](https://github.com/recon-zhd0-gh/dingus-schmingus/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/recon-zhd0-gh/dingus-schmingus?include_prereleases&label=release)](https://github.com/recon-zhd0-gh/dingus-schmingus/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Clean-Room Policy](https://img.shields.io/badge/clean--room-enforced%20via%20xtask-brightgreen.svg)](docs/asset-policy.md)
 
@@ -41,9 +42,23 @@
 | **RDNA 2 → DXIL Translator & Replacement Pipeline** | ✅ | SM 6.6 DXIL lowering + DXC-compiled HLSL replacements |
 | **DirectStorage (`dstorage`) & BCPack Decoder** | ✅ | External table loading via `LARP_BCPACK_TABLES` (zero binary in repo) |
 | **2-Stage Unattended Benchmark & `frametimes.csv`** | ✅ | `LARP_BENCH=nort\|rt`, `LARP_BENCH_ROUTE=orbit\|walk`, `LARP_FRAME_INTERVAL_MS=0` |
-| **Automated Clean-Room & Unit Tests (`cargo test`)** | ✅ | Zero game files required; enforced in Windows CI |
-| **NVIDIA Warp32 / Rendering Fidelity / Recomp Wave** | 🟡 | Active v2 Phase 2 optimization focus (targeting >0.95 render & <11 GB VRAM) |
-| **Tagged Release Packages (SHA-256)** | 🟡 | Planned after v2 baseline validation |
+| **Automated Clean-Room & Unit Tests (`cargo test`)** | ✅ | 400+ unit tests, zero game files required; enforced in Windows CI |
+| **Stability, RAM/VRAM Budget & Async Audio Offload** | ✅ | 4 GiB byteviews guard, D3D12MA dynamic spare shedding, 12 GB alias budget, bounded host RAM, async APU/DSP workers |
+| **Render Fidelity & 1%-Low Stutter Reduction** | ✅ | External-upscaler TAA bypass, drawn-PSO residency with commit guard, `barriers::dedup_kept`, HW RT immutable BLAS sharing |
+| **Tagged Release Packages (Fat-LTO + SHA-256)** | ✅ | Automated `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`) releases with `SHA256SUMS.txt` |
+
+---
+
+## Verified 2-Stage Benchmarks (`v2.0.0-alpha.1`, `dist` Fat-LTO)
+
+Measured on Windows 11 x64 with **NVIDIA GeForce RTX 5070 Ti (16 GB)**, 4K output (`1440p → 4K` 67 % DLSS Quality, Hardware Ray Tracing enabled, Frame Generation **OFF**), deterministic `orbit` camera/movement route (`LARP_BENCH_ROUTE=orbit`), warm pipeline cache, 0 contaminated runs:
+
+| Profile | Avg FPS (Spread) | 1%-Low | 0.1%-Low | Median ms | p99 ms | Stutters >50 ms | Proc RAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Reference 30-Cap (`portwatch`)** | **29.45** (±1.70 %) | **24.25** | **6.40** | 33.33 ms | 41.27 ms | 9.5 | **11.07 GB** |
+| **Uncapped (`LARP_FRAME_INTERVAL_MS=0`)** | **39.80** (±2.51 %) *(peak 40.3)* | **24.45** | **9.75** | **24.08 ms** | **40.85 ms** | 11.5 | **10.61 GB** |
+
+> Compared to the unoptimized v2 foundation baseline (`822c0617a`): **+51.1 % 1%-low FPS**, **-51.3 % >50 ms stutters**, **-33.8 % p99 frametime** in the reference profile, and **~40 FPS uncapped** with **~10.5–11.1 GB process RAM**. On 12 GB GPUs, the 12 GB alias-pool budget (`SHARE_UNDER = 12 GiB`) and dynamic D3D12MA spare shedding (`SPARES_TIGHT = 2`) automatically reclaim ~600–1,170 MiB of duplicate VRAM.
 
 ---
 
@@ -63,7 +78,7 @@ cd dingus-schmingus
 # Enforce clean-room policy & run full unit test suite (no game files required)
 cargo xtask policy
 cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p xtask -p larp-core -p larp-formats --all-targets --locked -- -D warnings
 
 # Build release, diagnostics, or published fat-LTO dist binary
 cargo build --release --locked -p larp

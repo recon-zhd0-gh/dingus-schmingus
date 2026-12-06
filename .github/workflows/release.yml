@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v2.0.0-alpha.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Fat-LTO Windows Release & SHA-256
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clean-Room Asset Policy
+        run: cargo xtask policy
+
+      - name: Strict Clippy on Clean-Room & Core Crates (-D warnings)
+        run: cargo clippy -p xtask -p larp-core -p larp-formats --all-targets -- -D warnings
+
+      - name: Workspace Unit Tests
+        run: cargo test --workspace
+
+      - name: Build Fat-LTO Distribution Binary
+        run: cargo build --profile dist -p larp
+
+      - name: Package Clean-Room Release Archive & SHA-256
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $stage = Join-Path $env:RUNNER_TEMP "dingus-schmingus-$tag-win64"
+          $zip   = Join-Path $env:RUNNER_TEMP "dingus-schmingus-$tag-win64.zip"
+          $sums  = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/dist/larp.exe" (Join-Path $stage "larp.exe") -Force
+          if (Test-Path "target/shader-replace") {
+            Copy-Item "target/shader-replace" (Join-Path $stage "shader-replace") -Recurse -Force
+          }
+          foreach ($f in @("LICENSE", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "docs/asset-policy.md")) {
+            if (Test-Path $f) { Copy-Item $f $stage -Force }
+          }
+          if (Test-Path "docs/controls.example.ini") {
+            Copy-Item "docs/controls.example.ini" $stage -Force
+          }
+
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash "target/dist/larp.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  dingus-schmingus-$tag-win64.zip"
+            "$exeHash  larp.exe"
+          ) | Set-Content -Path $sums -Encoding ASCII
+
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_SUMS=$sums" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $isPre = $tag -match '-(alpha|beta|rc)'
+          $args = @('release', 'create', $tag, $env:RELEASE_ZIP, $env:RELEASE_SUMS, '--title', "dingus-schmingus $tag", '--generate-notes')
+          if ($isPre) { $args += '--prerelease' }
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $env:RELEASE_ZIP $env:RELEASE_SUMS --clobber
+          } else {
+            gh @args
+          }
