@@ -229,7 +229,7 @@ impl Recorder {
 
     fn measured_slice(&self, skip_secs: f64) -> Option<&[f64]> {
         let total: f64 = self.frames.iter().sum();
-        let skip = if skip_secs > 0.0 && total >= 2.0 * skip_secs - 10.0 {
+        let skip = if skip_secs > 0.0 && total >= skip_secs + 25.0 {
             skip_secs
         } else {
             0.0
@@ -350,5 +350,11 @@ mod tests {
         assert_eq!(parse_interval_ms("16.667"), Some(16.667));
         assert_eq!(parse_interval_ms("-1"), None);
         assert_eq!(parse_interval_ms("1001"), None);
+
+        // A 120 s sanity run must still skip the 65 s startup window.
+        let mut r2 = Recorder::default();
+        (0..120).for_each(|_| r2.add(1.0));
+        let s2 = r2.summary_with_skip(65.0).expect("120 s summary");
+        assert_eq!(s2.frames, 55);
     }
 }

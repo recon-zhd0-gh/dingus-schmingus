@@ -955,14 +955,35 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
+/// Whether startup prewarm queueing and menu input hold are skipped so pipelines
+/// compile lazily on first draw/dispatch (still reading from and writing to the
+/// persistent blob cache). Enabled automatically during automated benchmarks
+/// (`LARP_BENCH`) unless `LARP_LAZY_PIPELINES=0` overrides it.
+fn lazy_pipelines() -> bool {
+    static LAZY: OnceLock<bool> = OnceLock::new();
+    *LAZY.get_or_init(|| {
+        let on = match std::env::var("LARP_LAZY_PIPELINES").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+            _ => larp_core::bench::running(),
+        };
+        if on {
+            tracing::info!("pipelines: lazy on-demand mode active (startup prewarm and menu hold skipped)");
+        }
+        on
+    })
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if !lazy_pipelines() {
+        static LISTED: std::sync::Once = std::sync::Once::new();
+        LISTED.call_once(listed);
+        queue(&p);
+    }
     p
 }
 
