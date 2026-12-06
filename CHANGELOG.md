@@ -3,6 +3,21 @@
 All notable changes to `dingus-schmingus` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0.0-alpha.2] - 2026-12-06
+
+### Added
+- **Phase 2.5 — GPU/CPU Frame-Prep, Display & Opt-in Concurrency Primitives:**
+  - Cached stencil-twin copyable footprints in `Twin` (`gamingwithhomie/larp@77e481062`), eliminating redundant per-frame D3D12 footprint queries.
+  - Compared swapchain dimensions against monitors in physical pixels (`gamingwithhomie/larp@c33539a5c`), fixing DPI/VRR borderless checks; trimmed perf kill-switches (`5e788217e`) and validated CLI memory budget args (`02fa2b5d0`).
+  - Batched `list::fillclose` and cached `HostTexture::format` / lock-free resource lookups (`Androtim/MiniVI@cb935e10c`).
+  - Added clean-room opt-in hot concurrency primitives (`LARP_RECOMP_SYNC=1`, off by default after A/B benchmarks; adapted from `ReTerryDavis/ReVIctory@22c60db0c`) with full prologue verification and unit tests.
+
+### Performance (A/B Verified on RTX 5070 Ti, Uncapped + `orbit` Route)
+- **0.1%-Low FPS:** `9.75 → 11.65 FPS` (**+19.5 %**)
+- **1%-Low FPS:** `24.45 → 24.85 FPS` *(peak `26.1 FPS`)*
+- **p99 Frametime:** `40.85 → 40.30 ms` · **Stutters >50 ms:** `11.5 → 10.5` (**-8.7 %**)
+- **Process RAM:** `10.61 → 10.27 GB` (**-340 MB**)
+
 ## [2.0.0-alpha.1] - 2026-12-06
 
 ### Changed

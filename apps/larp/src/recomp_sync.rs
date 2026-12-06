@@ -1,5 +1,6 @@
 //! Clean-room Rust acceleration of hot title concurrency primitives
-//! (`LARP_RECOMP_SYNC=1|0`, enabled by default on matching retail builds).
+//! (`LARP_RECOMP_SYNC=1`, opt-in; off by default after A/B benchmarks showed
+//! lower 1%-low/p99 latency on single-CCD desktops without detour relay overhead).
 //!
 //! Adapted from `ReTerryDavis/ReVIctory@22c60db0c` (GPL-3.0-or-later):
 //! - `CriticalSectionLock` (`+0x4b40`, 14,586 call sites): replaces the out-of-line
@@ -104,10 +105,10 @@ fn enabled() -> bool {
 }
 
 fn parse_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
+    raw.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
 }
@@ -419,7 +420,6 @@ unsafe fn install_one(
 /// before any title thread executes (`LARP_RECOMP_SYNC=0` disables).
 pub fn install(blake3_hex: &str, base: usize) {
     if !enabled() {
-        tracing::info!("recomp_sync: disabled via LARP_RECOMP_SYNC=0");
         return;
     }
     if blake3_hex != RETAIL_BUILD {
@@ -528,13 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn env_switch_defaults_on_and_honors_disable() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some("on")));
+    fn env_switch_defaults_off_and_honors_opt_in() {
+        assert!(!parse_enabled(None));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("off")));
         assert!(!parse_enabled(Some("FALSE")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("TRUE")));
     }
 
     #[test]

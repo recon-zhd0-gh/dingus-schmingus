@@ -49,16 +49,16 @@
 
 ---
 
-## Verified 2-Stage Benchmarks (`v2.0.0-alpha.1`, `dist` Fat-LTO)
+## Verified 2-Stage Benchmarks (`v2.0.0-alpha.2`, `dist` Fat-LTO)
 
 Measured on Windows 11 x64 with **NVIDIA GeForce RTX 5070 Ti (16 GB)**, 4K output (`1440p → 4K` 67 % DLSS Quality, Hardware Ray Tracing enabled, Frame Generation **OFF**), deterministic `orbit` camera/movement route (`LARP_BENCH_ROUTE=orbit`), warm pipeline cache, 0 contaminated runs:
 
 | Profile | Avg FPS (Spread) | 1%-Low | 0.1%-Low | Median ms | p99 ms | Stutters >50 ms | Proc RAM |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Reference 30-Cap (`portwatch`)** | **29.45** (±1.70 %) | **24.25** | **6.40** | 33.33 ms | 41.27 ms | 9.5 | **11.07 GB** |
-| **Uncapped (`LARP_FRAME_INTERVAL_MS=0`)** | **39.80** (±2.51 %) *(peak 40.3)* | **24.45** | **9.75** | **24.08 ms** | **40.85 ms** | 11.5 | **10.61 GB** |
+| **Uncapped (`LARP_FRAME_INTERVAL_MS=0`)** | **39.20–39.80** (±1.53 %) *(peak 40.3)* | **24.85** *(peak 26.1)* | **11.65** | **24.08–24.84 ms** | **40.30 ms** | **10.5** | **10.27 GB** |
 
-> Compared to the unoptimized v2 foundation baseline (`822c0617a`): **+51.1 % 1%-low FPS**, **-51.3 % >50 ms stutters**, **-33.8 % p99 frametime** in the reference profile, and **~40 FPS uncapped** with **~10.5–11.1 GB process RAM**. On 12 GB GPUs, the 12 GB alias-pool budget (`SHARE_UNDER = 12 GiB`) and dynamic D3D12MA spare shedding (`SPARES_TIGHT = 2`) automatically reclaim ~600–1,170 MiB of duplicate VRAM.
+> Compared to the unoptimized v2 foundation baseline (`822c0617a`): **+51.1 % 1%-low FPS**, **-51.3 % >50 ms stutters**, **-33.8 % p99 frametime** in the reference profile, and **+77.9 % 0.1%-low FPS** (`6.55 → 11.65`) with **10.27 GB process RAM** uncapped. On 12 GB GPUs, the 12 GB alias-pool budget (`SHARE_UNDER = 12 GiB`) and dynamic D3D12MA spare shedding (`SPARES_TIGHT = 2`) automatically reclaim ~600–1,170 MiB of duplicate VRAM.
 
 ---
 
