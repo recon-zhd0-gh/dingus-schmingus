@@ -827,6 +827,7 @@ fn sweep() {
     });
     crate::heapfeed::reclaim_idle(if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 });
     crate::poolheap::reclaim_stale();
+    crate::rt::prune_live();
     crate::shadow::let_go_idle();
 }
 
