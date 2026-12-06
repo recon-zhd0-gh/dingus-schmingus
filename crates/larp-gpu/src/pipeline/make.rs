@@ -1085,6 +1085,13 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if lazy_pipelines() {
+        tracing::info!(
+            queued = WAITING.load(Ordering::Relaxed),
+            "pipelines: lazy mode skips wait_until_all_made at render phase build"
+        );
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
