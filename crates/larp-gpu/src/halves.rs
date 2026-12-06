@@ -8,6 +8,7 @@
 //! of the stage's list by `crate::draw`, `table_lists`); the title's own
 //! slot keeps the title's format for the programs that read it as floats.
 
+#[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::descriptor::View;
@@ -142,11 +143,15 @@ pub(crate) enum N {
     /// Half places whose view no integer handle serves exactly.
     Unhandled,
 }
+#[cfg(feature = "diagnostics")]
 const COUNTS: usize = 8;
+#[cfg(feature = "diagnostics")]
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
-pub(crate) fn add(n: N, by: u64) {
-    COUNT[n as usize].fetch_add(by, Relaxed);
+#[inline]
+pub(crate) fn add(_n: N, _by: u64) {
+    #[cfg(feature = "diagnostics")]
+    COUNT[_n as usize].fetch_add(_by, Relaxed);
 }
 
 /// Half places looked at, by the format of their view (0: none, or not a
@@ -181,4 +186,25 @@ pub(crate) fn report(frames: f64) {
         if formats.is_empty() { "none".into() } else { formats.join(", ") },
         at(N::Unhandled),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unsigned_twin;
+
+    /// The 16-bit float and signed formats and their unsigned twins (the
+    /// layouts the half paths move integers through); anything else, above
+    /// all a format that already is unsigned, has no twin.
+    #[test]
+    fn unsigned_twin_maps_the_sixteen_bit_formats_only() {
+        assert_eq!(unsigned_twin(10), Some(12));
+        assert_eq!(unsigned_twin(14), Some(12));
+        assert_eq!(unsigned_twin(34), Some(36));
+        assert_eq!(unsigned_twin(38), Some(36));
+        assert_eq!(unsigned_twin(54), Some(57));
+        assert_eq!(unsigned_twin(59), Some(57));
+        for other in [0, 12, 36, 57, 9] {
+            assert_eq!(unsigned_twin(other), None, "{other} should have no twin");
+        }
+    }
 }
