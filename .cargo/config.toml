@@ -1,3 +1,6 @@
+[alias]
+xtask = "run --package xtask --"
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's

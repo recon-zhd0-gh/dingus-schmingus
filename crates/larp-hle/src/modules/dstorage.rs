@@ -1118,9 +1118,9 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables larp ships with.
+/// Loads external BCPack tables from outside the repository.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    Tables::load_external()
 }
 
 /// A compressed request's source: borrowed from memory, or read from the

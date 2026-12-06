@@ -10,9 +10,11 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! read externally at run time ([`Tables::load_external`]) and never
+//! committed to this repository (see `docs/asset-policy.md`).
 
 use std::fmt;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -34,13 +36,52 @@ const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
 
-/// The tables larp ships with (see [`Tables::parse`]).
-const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
+/// What decides this decoder's output: its source (external table bytes are
+/// mixed in by the storage cache when loaded).
+pub const IDENTITY: [&[u8]; 1] = [include_bytes!("bcpack.rs")];
 
-/// What decides this decoder's output: its source and its tables. The
-/// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// Locates an external BCPack table file outside the repository.
+///
+/// Search order:
+/// 1. `LARP_BCPACK_TABLES` or `VICTORY_BCPACK_TABLES` environment variable;
+/// 2. `bcpack-tables.bin` beside the running executable;
+/// 3. `%LOCALAPPDATA%\{dingus,larp,victory}\bcpack-tables.bin`.
+pub fn find_external_tables_path() -> Option<PathBuf> {
+    for var in ["LARP_BCPACK_TABLES", "VICTORY_BCPACK_TABLES"] {
+        if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("bcpack-tables.bin");
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        for sub in ["dingus", "larp", "victory"] {
+            let candidate = PathBuf::from(&local).join(sub).join("bcpack-tables.bin");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Reads the external BCPack table file bytes, returning its resolved path and contents.
+pub fn load_external_bytes() -> Result<(PathBuf, Vec<u8>), String> {
+    let path = find_external_tables_path().ok_or_else(|| {
+        "no external BCPack table file found: set LARP_BCPACK_TABLES (or VICTORY_BCPACK_TABLES) \
+         or place bcpack-tables.bin in %LOCALAPPDATA%\\dingus\\ (never inside the repository)"
+            .to_owned()
+    })?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("reading external BCPack tables {}: {e}", path.display()))?;
+    Ok((path, bytes))
+}
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -127,9 +168,11 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables larp ships with.
-    pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(BUILTIN)
+    /// Loads and parses the external BCPack tables (never committed in-repo).
+    pub fn load_external() -> Result<Tables, String> {
+        let (path, bytes) = load_external_bytes()?;
+        Tables::parse(&bytes)
+            .map_err(|e| format!("parsing external BCPack tables {}: {e}", path.display()))
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -1198,15 +1241,61 @@ fn bc6<'a>(
 mod tests {
     use super::*;
 
+    /// Builds a minimal, synthetic valid table blob (all zeros except tiling
+    /// frequencies and deterministic BC7 dictionary entries) so unit tests
+    /// run clean-room without any external table file.
+    fn synthetic_tables() -> Vec<u8> {
+        let mut out = vec![0u8; TABLES_SIZE];
+        let mut at = 0usize;
+        for m in 0..MODELS {
+            let used = m / 16 + 2;
+            let mut rem = 1u32 << 16;
+            for b in 0..used {
+                let shift = b.saturating_sub(1);
+                let val = if b + 1 == used {
+                    rem >> shift
+                } else {
+                    1
+                };
+                rem -= val << shift;
+                out[at..at + 2].copy_from_slice(&(val as u16).to_le_bytes());
+                at += 2;
+            }
+            at += (BUCKETS - used) * 2;
+        }
+        // Populate synthetic BC7 dictionary entries at the tail of the blob.
+        let bc7_offset = TABLES_SIZE - DICTIONARY * (50 + 66);
+        for k in 0..DICTIONARY {
+            let entry = bc7_offset + k * (50 + 66);
+            let ix_off = entry + 50;
+            // Synthetic two-byte bit widths (`bits[0]`, `bits[1]`).
+            out[ix_off] = 2;
+            out[ix_off + 1] = if k % 2 == 0 { 0 } else { 3 };
+            let widths = u16::from(out[ix_off]) | (u16::from(out[ix_off + 1]) << 8);
+            // Word 0 of indices holds `widths` for k > 0 (matching console layout).
+            let w0 = if k > 0 { widths } else { 0 };
+            out[ix_off + 2..ix_off + 4].copy_from_slice(&w0.to_le_bytes());
+            // Fill remaining words; keep set 1 tail zero when bits[1] == 0.
+            let limit = if out[ix_off + 1] == 0 { 17 } else { 32 };
+            for w in 1..limit {
+                let v = ((k + w) & 0x0f) as u16;
+                let pos = ix_off + 2 + w * 2;
+                out[pos..pos + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
     /// The BC7 dictionary as the console's decoder reads it: the word after
     /// the widths is pixel 0's index (the widths again in all entries but the
     /// first), so set 1 holds only the spilled 32nd word. The old reading
     /// (`LARP_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
     #[test]
     fn bc7_dictionary_indices_line_up() {
+        let blob = synthetic_tables();
         let (new, old) = (
-            Tables::parse_with(BUILTIN, false).unwrap(),
-            Tables::parse_with(BUILTIN, true).unwrap(),
+            Tables::parse_with(&blob, false).unwrap(),
+            Tables::parse_with(&blob, true).unwrap(),
         );
         for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
             assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
