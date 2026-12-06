@@ -1,8 +1,11 @@
 //! Unattended 2-stage in-game benchmark support (`LARP_BENCH=rt|nort` or `VICTORY_BENCH=rt|nort`).
 //!
 //! When benchmark mode is enabled, the compatibility layer:
-//! - briefly presses Enter / gamepad A once a second during startup (`5..55 s`) to advance
-//!   past title and menu screens into gameplay (finishing strictly before measurement starts),
+//! - briefly pulses Enter / gamepad A once a second during initial boot (`5..26 s`) to advance
+//!   past title and menu screens,
+//! - holds Left Shift (`0xA0`) and gamepad A in repeating 3.5 s hold / 0.5 s release windows
+//!   (`26..58 s`) so any opening cutscene is skipped as soon as it starts (finishing strictly
+//!   before movement and measurement begin),
 //! - optionally drives a deterministic clean-room controller/camera route
 //!   (`LARP_BENCH_ROUTE=idle|orbit|walk` or `VICTORY_BENCH_ROUTE`),
 //! - records presented frame intervals, omitting the initial startup/settle window
@@ -15,17 +18,28 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Default seconds at the start omitted from frame-rate statistics (boot, menus,
-/// and post-menu settle) when the run is at least twice this length.
+/// opening cutscene skip, and post-menu settle) when the run is at least twice this length.
 pub const SKIPPED_SECONDS: f64 = 65.0;
 
 /// Seconds from the title's first input poll during which Enter / A is pulsed
-/// once a second to advance past start screens and menus into gameplay.
-/// Ends cleanly before [`SKIPPED_SECONDS`] so synthetic menu presses never
-/// contaminate the measured window.
-const ENTER_SECONDS: std::ops::Range<f64> = 5.0..55.0;
+/// once a second to advance past start screens and menus into loading.
+const ENTER_SECONDS: std::ops::Range<f64> = 5.0..26.0;
+
+/// Seconds from the title's first input poll during which Left Shift (`0xA0`) and
+/// gamepad A are held in repeating 3.5 s hold / 0.5 s release windows so any
+/// opening cutscene is skipped as soon as it begins. Ends cleanly before
+/// [`ROUTE_START_SECONDS`] and [`SKIPPED_SECONDS`].
+const CUTSCENE_SKIP_SECONDS: std::ops::Range<f64> = 26.0..58.0;
+
+/// Length of each repeating cutscene-skip cycle (3.5 s continuous hold + 0.5 s release).
+const CUTSCENE_SKIP_CYCLE_SECONDS: f64 = 4.0;
+const CUTSCENE_SKIP_HOLD_SECONDS: f64 = 3.5;
+
+/// Windows virtual key code for Left Shift (`VK_LSHIFT`), matching host keyboard reports.
+const VK_LSHIFT: u8 = 0xA0;
 
 /// Second from the title's first input poll at which the deterministic movement
-/// route begins (after a short settle gap following [`ENTER_SECONDS`]).
+/// route begins (after a short settle gap following [`CUTSCENE_SKIP_SECONDS`]).
 const ROUTE_START_SECONDS: f64 = 60.0;
 
 /// Reads a `LARP_*` environment variable with fallback to the legacy `VICTORY_*` name.
@@ -130,15 +144,38 @@ pub fn parse_interval_ms(spec: &str) -> Option<f64> {
         .filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
 }
 
-/// Whether Enter / A is held down at `seconds` (brief 150 ms pulse once per second).
+/// Whether Enter / A is pulsed at `seconds` (brief 150 ms tap once per second).
 fn enter_down(seconds: f64) -> bool {
     ENTER_SECONDS.contains(&seconds) && seconds.fract() < 0.15
+}
+
+/// Whether the cutscene-skip hold (Left Shift / gamepad A) is active at `seconds`
+/// (repeating 3.5 s continuous hold + 0.5 s release across [`CUTSCENE_SKIP_SECONDS`]).
+fn cutscene_skip_down(seconds: f64) -> bool {
+    CUTSCENE_SKIP_SECONDS.contains(&seconds)
+        && (seconds - CUTSCENE_SKIP_SECONDS.start).rem_euclid(CUTSCENE_SKIP_CYCLE_SECONDS)
+            < CUTSCENE_SKIP_HOLD_SECONDS
+}
+
+/// Whether synthetic gamepad button A should be held at `seconds`
+/// (menu confirm taps during [`ENTER_SECONDS`], continuous cutscene-skip holds
+/// during [`CUTSCENE_SKIP_SECONDS`]).
+pub fn synthetic_gamepad_a_at(seconds: f64) -> bool {
+    enter_down(seconds) || cutscene_skip_down(seconds)
+}
+
+/// Whether synthetic gamepad button A is currently held by the automated benchmark.
+pub fn synthetic_gamepad_a() -> bool {
+    running() && synthetic_gamepad_a_at(bench_elapsed())
 }
 
 /// Virtual key codes driven at `seconds` for `route`.
 pub fn route_keys(route: Route, seconds: f64) -> Vec<u8> {
     if enter_down(seconds) {
         return vec![0x0D];
+    }
+    if cutscene_skip_down(seconds) {
+        return vec![VK_LSHIFT];
     }
     if seconds < ROUTE_START_SECONDS {
         return Vec::new();
@@ -163,13 +200,13 @@ pub fn route_keys(route: Route, seconds: f64) -> Vec<u8> {
             if phase < 4.0 {
                 vec![b'W']
             } else if phase < 8.0 {
-                vec![b'W', 0x10, b'L']
+                vec![b'W', VK_LSHIFT, b'L']
             } else if phase < 12.0 {
                 vec![b'W', b'D']
             } else if phase < 16.0 {
                 vec![b'L', b'I']
             } else if phase < 20.0 {
-                vec![b'W', 0x10, b'J']
+                vec![b'W', VK_LSHIFT, b'J']
             } else {
                 vec![b'S', b'A']
             }
@@ -330,22 +367,39 @@ mod tests {
     }
 
     #[test]
-    fn enter_pulses_end_strictly_before_measurement_skip() {
+    fn enter_and_cutscene_skip_end_strictly_before_measurement_skip() {
         const {
-            assert!(ENTER_SECONDS.end < ROUTE_START_SECONDS);
+            assert!(ENTER_SECONDS.end <= CUTSCENE_SKIP_SECONDS.start);
+            assert!(CUTSCENE_SKIP_SECONDS.end < ROUTE_START_SECONDS);
             assert!(ROUTE_START_SECONDS < SKIPPED_SECONDS);
         }
         assert!(!enter_down(4.9));
         assert!(enter_down(5.05));
-        assert!(enter_down(54.05));
-        assert!(!enter_down(55.05));
+        assert!(synthetic_gamepad_a_at(5.05));
+        assert!(enter_down(25.05));
+        assert!(!enter_down(26.05));
+
+        // Repeating 3.5 s hold + 0.5 s release during cutscene-skip window (26..58 s)
+        assert!(cutscene_skip_down(26.0));
+        assert!(cutscene_skip_down(29.4));
+        assert!(!cutscene_skip_down(29.6));
+        assert!(cutscene_skip_down(30.1));
+        assert!(cutscene_skip_down(57.4));
+        assert!(!cutscene_skip_down(57.6));
+        assert!(!cutscene_skip_down(58.0));
+
+        assert_eq!(route_keys(Route::Orbit, 27.5), vec![VK_LSHIFT]);
+        assert!(synthetic_gamepad_a_at(27.5));
+        assert!(route_keys(Route::Orbit, 29.6).is_empty());
+        assert!(!synthetic_gamepad_a_at(29.6));
+        assert!(!synthetic_gamepad_a_at(61.0));
     }
 
     #[test]
     fn routes_and_interval_parsing_work() {
         assert_eq!(route_keys(Route::Orbit, 61.0), vec![b'L']);
         assert_eq!(route_keys(Route::Orbit, 65.0), vec![b'W', b'L']);
-        assert_eq!(route_keys(Route::Walk, 65.0), vec![b'W', 0x10, b'L']);
+        assert_eq!(route_keys(Route::Walk, 65.0), vec![b'W', VK_LSHIFT, b'L']);
         assert_eq!(parse_interval_ms("0"), Some(0.0));
         assert_eq!(parse_interval_ms("16.667"), Some(16.667));
         assert_eq!(parse_interval_ms("-1"), None);

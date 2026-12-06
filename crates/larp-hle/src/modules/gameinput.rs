@@ -1589,8 +1589,8 @@ mod host {
         ps_cache: Vec<(u64, PadState)>,
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        fn physical_pad(&mut self, slot: usize) -> Option<PadState> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1640,6 +1640,22 @@ mod host {
             }
             ps_slot(slot, u64::MAX);
             None
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let physical = self.physical_pad(slot);
+            if slot == 0 && larp_core::bench::running() {
+                // Keep a virtual slot-0 gamepad connected for the entire benchmark run so the
+                // title never raises a controller-disconnect dialog when synthetic A-hold ends.
+                let mut pad = physical.unwrap_or_default();
+                if larp_core::bench::synthetic_gamepad_a() {
+                    pad.buttons |= A;
+                }
+                return Some(pad);
+            }
+            physical
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
