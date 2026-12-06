@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="A bridge arch over a deck line">
+  <rect width="128" height="128" rx="28" fill="#101418"/>
+  <path d="M22 90h84" fill="none" stroke="#9aa4af" stroke-width="7" stroke-linecap="round"/>
+  <path d="M30 90c0-38 68-38 68 0" fill="none" stroke="#4f9d69" stroke-width="7" stroke-linecap="round"/>
+  <path d="M46 90V66M64 90V62M82 90V66" fill="none" stroke="#5f6b78" stroke-width="6" stroke-linecap="round"/>
+</svg>

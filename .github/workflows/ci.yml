@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, v2-foundation]
   pull_request:
-    branches: [main, amd-test, linux-test]
+    branches: [main, v2-foundation]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -35,7 +35,6 @@ jobs:
                 *.sh) bash -n "$f" ;;
               esac
             done
-            echo "All linux/ scripts passed LF and bash -n checks."
           fi
 
       - name: Block committed binaries and archives in PRs
@@ -43,46 +42,51 @@ jobs:
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|bin|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
           if [ -n "$BAD" ]; then
             echo "::error::Binary or archive files must not be committed to the repository:"
             echo "$BAD"
             exit 1
           fi
-          echo "No forbidden binaries found in PR diff."
 
   windows-build-test:
-    name: Windows Build & Tests
+    name: Windows Policy, Clippy, Tests & Build
     runs-on: windows-latest
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace unit tests
+      - name: Clean-Room Asset Policy
+        run: cargo xtask policy
+
+      - name: Strict Clippy on Clean-Room & Core Crates (-D warnings)
+        run: cargo clippy -p xtask -p larp-core -p larp-formats --all-targets -- -D warnings
+
+      - name: Workspace Unit Tests
         run: cargo test --workspace
 
-      - name: Verify PR #376 Windows PSO blob scoping test
-        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
-
-      - name: Check diagnostics feature build
+      - name: Check Diagnostics Feature Build
         run: cargo check --workspace --features diagnostics
 
-      - name: Build release binary
+      - name: Build Release Binary
         run: cargo build --release -p larp
 
-      - name: Upload PR test binary (7-day artifact)
+      - name: Upload PR Test Binary (7-day artifact)
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: dingus-v2-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error

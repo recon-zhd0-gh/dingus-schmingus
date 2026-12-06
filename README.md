@@ -1,150 +1,101 @@
-# larp (Community Enhanced Fork)
+![dingus-schmingus logo](docs/logo.svg)
 
-[![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/gamingwithhomie/larp?label=latest%20stable)](https://github.com/gamingwithhomie/larp/releases/latest)
+# dingus-schmingus (v2)
+
+[![CI](https://github.com/recon-zhd0-gh/dingus-schmingus/actions/workflows/ci.yml/badge.svg)](https://github.com/recon-zhd0-gh/dingus-schmingus/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Clean-Room Policy](https://img.shields.io/badge/clean--room-enforced%20via%20xtask-brightgreen.svg)](docs/asset-policy.md)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+**A strictly clean-room Xbox Series (GDK / Scarlett) to Windows 11 Direct3D 12 compatibility layer in Rust — focused on NVIDIA RTX (Warp32), low-stutter 1% lows, reproducible benchmarking, and zero-binary repository hygiene.**
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+`dingus-schmingus` runs the console x64 executable natively on your PC CPU and provides clean-room host implementations of the console platform around it:
 
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/gamingwithhomie/larp/discussions/909)**.
->
-> **Codeberg Mirror (backup if GitHub is unavailable):** **[https://codeberg.org/gamingwithhomie/larp](https://codeberg.org/gamingwithhomie/larp)** — mirror of code, branches, tags, and release ZIPs.
+- **PE32+ Loader & System HLE (`larp-pe`, `larp-loader`, `larp-hle`)** — maps the executable, resolves `kernelx`, `xgameruntime`, `xmem`, `dstorage` (DirectStorage), audio (`XMA`/`Opus`), and `gameinput` (XInput, DualSense/DS4 HID, keyboard & mouse).
+- **Direct3D 12 Backend (`larp-gpu`)** — implements `d3d12_xs` on host Direct3D 12 with D3D12 Memory Allocator (D3D12MA), lock-free `RangeSet` heap tracking, AVX2 shadow diffing, staged-view reaping, DRED crash diagnostics, and optional runtime-loaded NVIDIA DLSS / Reflex (Streamline) and AMD FSR (FidelityFX).
+- **RDNA 2 → DXIL Shader Translation (`larp-shader`)** — translates console Wave64 RDNA 2 shaders to DXIL (SM 6.6) with Warp32 lowering and DXC-compiled HLSL replacements.
+- **2-Stage Unattended Benchmark & Telemetry (`larp-core::bench`, `larp-gpu::bench`)** — built-in deterministic movement/camera routes (`idle`, `orbit`, `walk`), uncapped frame-pacing (`LARP_FRAME_INTERVAL_MS=0`), full percentile/stutter statistics (`p95`, `p99`, `p99.9`, `1% low`, `0.1% low`, `>50 ms` / `>100 ms`), and per-frame `frametimes.csv` export.
+
+> [!IMPORTANT]
+> **Strictly Clean-Room / Zero Committed Binaries:** This repository holds **no game files, no keys, no `bcpack-tables.bin`, no executables, and no binary artifacts**. Automated `cargo xtask policy` checks enforce this on every commit and CI run ([docs/asset-policy.md](docs/asset-policy.md)). You must supply your own lawfully obtained files and external BCPack table file.
 
 ---
 
 ## Documentation Hub
 
-| Guide | What It Covers |
-|---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| Document | Contents |
+| :--- | :--- |
+| **[docs/asset-policy.md](docs/asset-policy.md)** | Zero-binary Clean-Room rules enforced by `cargo xtask policy` |
+| **[CHANGELOG.md](CHANGELOG.md)** | v2 foundation changes and archived v1 history |
+| **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** | Full GPL-3.0 / MIT upstream credits & attribution |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Development workflow, coding standards, and PR checklist |
+| **[SECURITY.md](SECURITY.md)** | Security reporting and supply-chain verification |
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## Status
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
-
-| Version | Branch / Release | Direct Source ZIP |
-|---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
-
----
-
-## 5-Step Quick Start
-
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (e.g. `larp-v1.1.8-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD users use the latest `-amd` pre-release) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and launchers).
-
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
-   ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-   ```
-   *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
-
----
-
-## Fast Self-Diagnosis (Most Common Issues)
-
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
-
-| Symptom / Error | Cause & Fix |
-|---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
-
----
-
-## Reporting Bugs (`larp zip-logs`)
-
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
-
-```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
-```
-
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
-
----
-
-## What's Added in This Fork (Up to v1.1.8)
-
-### Recent Release Highlights
-- **v1.1.8 (Current Stable — Windows NVIDIA + Linux/Proton, Cache: NONE):**
-  - **Progressive host RAM leak fixed (#795, #826):** zeroes uninitialized padding in placed views, bounds `draw::State::persistent` buffer retention, and caps ownerless view-table entries (`LARP_OWNERLESS_VIEWS`).
-  - **5-second periodic stutters & GPU hitches fixed (#464, #497):** removes the blocking 5 s full-GPU `settle()` drain before upload sweep, adds targeted RT UAV barriers, stack-allocates `SetDescriptorHeaps`, and bounds descriptor reader spinning.
-  - **Audio stutter & crackle fixes (#515, #860):** decouples time-critical mixer reads from XMA voice decoding and adds `LARP_AUDIO_LOCK` to keep the APU heap locked in memory.
-  - **Hybrid-GPU laptop auto-selection (#852):** prefers `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` hardware adapters supporting Enhanced Barriers instead of failing on Intel/AMD iGPUs.
-  - **DualSense R2 stuck-trigger fix (#875):** releases zero-strength mode `0x26` with `effect_off()` (`0x05`) and clears triggers + rumble cleanly on exit.
-  - **Display, Frame Gen & QoL (#804, #803, #870, #508, #824, #829, #753, #761, #736, #738, #821, #814, #869, #796, #741):** 240Hz+ DSC borderless "No Signal" fix, GPU-bound DLSS-FG pacer fixes, named NGX error codes, native `5120×1440` (32:9), reversible F10 graphics performance preset, F10 keyboard driving toggle, raw null UAV views, low-4 GiB startup cushion, `LARP_PIPELINE_BLOBS=0`, non-UTF-8 `zip-logs`, and `settings.ini` BOM fix.
-- **v1.1.8-amd (AMD Radeon [Test]):** includes all `v1.1.8` Stable fixes **plus** `LARP_NO_LIVE_QUADS` (the confirmed `#353`/`#430` live-quads kill-form fix for AMD `0x887A0006 DEVICE_HUNG` at world entry), `LARP_EVEN_PACING=1`, AMD typed integer stride-table fix, and >4 GiB element buffer view guard.
-- **v1.1.8-linux (Linux / Proton):** includes `#738` (`LARP_PIPELINE_BLOBS=0` for `#732` RADV/RDNA2), `#755` (SteamOS/UMA/APU & AMD Wine/RADV optimizations, adaptive Wine write-guard, event-driven FG pacer), Steam `libraryfolders.vdf` Proton auto-detection (`#720`), opt-in `LARP_RADV_TRANSFER_QUEUE=1` (`#498`/`#517`), and RAM-aware 16 GB compile worker protection (`#456`).
-- **v1.1.7:** driver/adapter/PIX-scoped Windows PSO blobs (`#376`), NVIDIA 616.x 40–139 GB `ptxas` OOM leak fix (`#249`/`#452`), RAM-aware 9/12 pipeline workers (~8% faster cold compile) + blob-writer exit flush, configurable `LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir` (`#512`), MFG Unlocker auto-Streamline backend (`#492`/`#438`/`#473`), per-minute `memory:` diagnostics (`#468`), Agility SDK loader (`#139`), crash stack-dump/watchdog switches (`#140`), full mouse button mapping, and optional Defender cache exclusion `.bat`.
-- **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
-- **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
-
-### Core Built-in Features
-- **9-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Polski, Português (Brasil), Türkçe, 简体中文, and 繁體中文.
-- **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`.
-- **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
+| Subsystem | Status | Notes |
+| :--- | :---: | :--- |
+| **PE32+ Loader & `kernelx` / `xgameruntime` / `xmem`** | ✅ | Native x64 execution, TLS, console instruction emulation |
+| **`d3d12_xs` Backend & D3D12MA Residency** | ✅ | Lock-free `RangeSet`, AVX2 shadow diffing, staged-view reaper, DRED |
+| **RDNA 2 → DXIL Translator & Replacement Pipeline** | ✅ | SM 6.6 DXIL lowering + DXC-compiled HLSL replacements |
+| **DirectStorage (`dstorage`) & BCPack Decoder** | ✅ | External table loading via `LARP_BCPACK_TABLES` (zero binary in repo) |
+| **2-Stage Unattended Benchmark & `frametimes.csv`** | ✅ | `LARP_BENCH=nort\|rt`, `LARP_BENCH_ROUTE=orbit\|walk`, `LARP_FRAME_INTERVAL_MS=0` |
+| **Automated Clean-Room & Unit Tests (`cargo test`)** | ✅ | Zero game files required; enforced in Windows CI |
+| **NVIDIA Warp32 / Rendering Fidelity / Recomp Wave** | 🟡 | Active v2 Phase 2 optimization focus (targeting >0.95 render & <11 GB VRAM) |
+| **Tagged Release Packages (SHA-256)** | 🟡 | Planned after v2 baseline validation |
 
 ---
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+### Prerequisites (Windows 11 x64)
+- Rust toolchain (`rust-toolchain.toml`, Edition 2024)
+- Visual Studio 2022/2026 C++ Build Tools (for `d3d12ma`)
+- Windows 10/11 SDK with `dxc.exe` (for compiling `shaders/replace/*.hlsl`)
+
+### Build & Verify
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
+git clone https://github.com/recon-zhd0-gh/dingus-schmingus
+cd dingus-schmingus
+
+# Enforce clean-room policy & run full unit test suite (no game files required)
+cargo xtask policy
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Build release, diagnostics, or published fat-LTO dist binary
+cargo build --release --locked -p larp
+cargo build --profile diag --locked -p larp --features diagnostics
+cargo build --profile dist --locked -p larp
 ```
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
+### External Runtime Requirements (Outside Repository)
+- **BCPack tables:** Place your `bcpack-tables.bin` outside the repo and point `LARP_BCPACK_TABLES` (or `VICTORY_BCPACK_TABLES`) to it, or store it at `%LOCALAPPDATA%\dingus\bcpack-tables.bin`.
+- **Optional Upscalers:** Supply NVIDIA Streamline (`LARP_STREAMLINE_DIR`) or AMD FidelityFX (`LARP_FIDELITYFX_DIR`) from their official upstream releases.
 
 ---
 
-## Credits, Contributors & License
+## Unattended 2-Stage Benchmarking
 
-### Upstream Foundations
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+```powershell
+# Example: 2-minute uncapped benchmark with deterministic camera/strafe route + CSV export
+$env:LARP_BENCH = "nort"
+$env:LARP_BENCH_MINUTES = "2"
+$env:LARP_BENCH_ROUTE = "orbit"          # idle | orbit | walk
+$env:LARP_FRAME_INTERVAL_MS = "0"        # 0 = uncapped, omit for title default (30 FPS)
+$env:LARP_BENCH_DIR = "$env:TEMP\dingus-bench"
+target\release\larp.exe run <path-to-title-exe> --execute
+```
 
-### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made this fork possible:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`.
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
+Outputs written outside the repository into `LARP_BENCH_DIR`:
+- `bench_stats.txt` — `average`, `median_ms`, `p95_ms`, `p99_ms`, `p999_ms`, `worst_ms`, `low_1pct`, `low_01pct`, `stutters_50ms`, `stutters_100ms`, `vram_gb`, `ram_gb`, `route`, `frame_interval_ms`
+- `frametimes.csv` — per-frame intervals (`frame,frametime_ms`) over the post-warmup measured window
+- `screenshot.png` — final backbuffer readback for visual regression inspection
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+---
 
+## License & Credits
+
+Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). Built on the shoulders of `gamingwithhomie/larp`, `VIctory`, `MiniVI`, `ReVIctory`, `VIctory-xmem`, `larp-amd`, and their contributors — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full attribution. Not affiliated with or endorsed by Microsoft/Xbox, NVIDIA, AMD, or any game publisher.

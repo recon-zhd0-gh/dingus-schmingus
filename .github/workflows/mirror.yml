@@ -2,7 +2,7 @@ name: Mirror to Codeberg
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, v2-foundation]
     tags: ['v*']
   release:
     types: [published]
@@ -24,31 +24,20 @@ jobs:
       - name: Push branches & tags to Codeberg (skips if CODEBERG_TOKEN not set)
         env:
           CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
-          MIRROR2_URL: ${{ secrets.MIRROR2_URL }}
-          MIRROR2_TOKEN: ${{ secrets.MIRROR2_TOKEN }}
+          CODEBERG_USER: ${{ secrets.CODEBERG_USER || 'recon-zhd0-gh' }}
+          CODEBERG_REPO: ${{ secrets.CODEBERG_REPO || 'recon-zhd0-gh/dingus-schmingus' }}
         run: |
           if [ -z "$CODEBERG_TOKEN" ]; then
             echo "CODEBERG_TOKEN secret not configured yet; skipping Codeberg git mirror."
           else
-            git remote add codeberg "https://gamingwithhomie:${CODEBERG_TOKEN}@codeberg.org/gamingwithhomie/larp.git"
-            git fetch origin main amd-test linux-test --tags || true
-            for b in main amd-test linux-test; do
+            git remote add codeberg "https://${CODEBERG_USER}:${CODEBERG_TOKEN}@codeberg.org/${CODEBERG_REPO}.git"
+            git fetch origin main v2-foundation --tags || true
+            for b in main v2-foundation; do
               if git show-ref --verify --quiet "refs/remotes/origin/$b"; then
                 git push codeberg "refs/remotes/origin/${b}:refs/heads/${b}" || true
               fi
             done
             git push codeberg --tags || true
-          fi
-
-          if [ -n "$MIRROR2_URL" ] && [ -n "$MIRROR2_TOKEN" ]; then
-            CLEAN_URL="${MIRROR2_URL#https://}"
-            git remote add mirror2 "https://oauth2:${MIRROR2_TOKEN}@${CLEAN_URL}"
-            for b in main amd-test linux-test; do
-              if git show-ref --verify --quiet "refs/remotes/origin/$b"; then
-                git push mirror2 "refs/remotes/origin/${b}:refs/heads/${b}" || true
-              fi
-            done
-            git push mirror2 --tags || true
           fi
 
   mirror-release:
@@ -61,6 +50,7 @@ jobs:
       - name: Mirror release notes & zip assets to Codeberg
         env:
           CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+          CODEBERG_REPO: ${{ secrets.CODEBERG_REPO || 'recon-zhd0-gh/dingus-schmingus' }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
           NAME: ${{ github.event.release.name }}
@@ -81,11 +71,11 @@ jobs:
             -H "Authorization: token ${CODEBERG_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" \
-            "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases" | jq -r '.id // empty')
+            "https://codeberg.org/api/v1/repos/${CODEBERG_REPO}/releases" | jq -r '.id // empty')
 
           if [ -z "$REL_ID" ]; then
             REL_ID=$(curl -sS -H "Authorization: token ${CODEBERG_TOKEN}" \
-              "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/tags/${TAG}" | jq -r '.id // empty')
+              "https://codeberg.org/api/v1/repos/${CODEBERG_REPO}/releases/tags/${TAG}" | jq -r '.id // empty')
           fi
 
           if [ -n "$REL_ID" ]; then
@@ -95,7 +85,7 @@ jobs:
               curl -sS -X POST \
                 -H "Authorization: token ${CODEBERG_TOKEN}" \
                 -F "attachment=@${f}" \
-                "https://codeberg.org/api/v1/repos/gamingwithhomie/larp/releases/${REL_ID}/assets?name=${fname}" >/dev/null
+                "https://codeberg.org/api/v1/repos/${CODEBERG_REPO}/releases/${REL_ID}/assets?name=${fname}" >/dev/null
               echo "Mirrored asset: $fname"
             done
           fi
