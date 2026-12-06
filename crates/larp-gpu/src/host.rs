@@ -2707,8 +2707,25 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if !plane_pass_has_subresources(slices, mips) {
+        return;
+    }
+    // Bind invariant descriptor heap, root signature, PSO and topology once
+    // before the (slice, mip) loop instead of re-binding on every subresource.
+    // SAFETY: an open list; the pass's heap, root signature and pipeline live
+    // for the process.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -2750,9 +2767,6 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -2769,13 +2783,34 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Whether a depth texture's extents give the plane pass a (slice, mip)
+/// subresource to record: a zero count in either dimension leaves the
+/// (slice, mip) loop no body, and the pass records nothing at all.
+fn plane_pass_has_subresources(slices: u32, mips: u32) -> bool {
+    slices != 0 && mips != 0
+}
+
+#[cfg(test)]
+mod plane_pass_tests {
+    use super::plane_pass_has_subresources;
+
+    #[test]
+    fn the_plane_pass_records_only_non_zero_slice_mip_extents() {
+        // A zero count in either dimension leaves the (slice, mip) loop no
+        // body: the pass must record nothing, as the old empty loop did.
+        assert!(!plane_pass_has_subresources(0, 1));
+        assert!(!plane_pass_has_subresources(1, 0));
+        assert!(!plane_pass_has_subresources(0, 0));
+        // Any non-zero extent pair has subresources to record.
+        assert!(plane_pass_has_subresources(1, 1));
+        assert!(plane_pass_has_subresources(256, 7));
     }
 }
 
