@@ -13410,6 +13410,10 @@ impl Host {
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
+            crate::bench::presented(|| {
+                let vram = self.video_memory().map_or(0, |m| m[1]);
+                (vram, private_resident())
+            });
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -13418,11 +13422,12 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            let bench_last = crate::bench::due();
             // Sent ahead ([`late`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
+            // read back at once (a saved, listed, or final benchmark frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let slot = if late() && !read_now && !bench_last {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -13493,6 +13498,22 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            let bench_shot = if bench_last {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let shot = crate::bench::read_back(&self.device, list, &back);
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                shot
+            } else {
+                None
+            };
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
@@ -13517,6 +13538,9 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            if bench_last {
+                crate::bench::finish(bench_shot);
+            }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -13532,6 +13556,10 @@ impl Host {
                 }
             }
             p.meter.frame(p.hwnd);
+            crate::bench::presented(|| {
+                let vram = self.video_memory().map_or(0, |m| m[1]);
+                (vram, private_resident())
+            });
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

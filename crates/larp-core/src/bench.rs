@@ -1,0 +1,354 @@
+//! Unattended 2-stage in-game benchmark support (`LARP_BENCH=rt|nort` or `VICTORY_BENCH=rt|nort`).
+//!
+//! When benchmark mode is enabled, the compatibility layer:
+//! - briefly presses Enter / gamepad A once a second during startup (`5..55 s`) to advance
+//!   past title and menu screens into gameplay (finishing strictly before measurement starts),
+//! - optionally drives a deterministic clean-room controller/camera route
+//!   (`LARP_BENCH_ROUTE=idle|orbit|walk` or `VICTORY_BENCH_ROUTE`),
+//! - records presented frame intervals, omitting the initial startup/settle window
+//!   (`LARP_BENCH_SKIP_SEC`, default `65 s`),
+//! - writes `screenshot.png`, `bench_stats.txt` (including p95/p99/p99.9, 1%-low, 0.1%-low,
+//!   and >50/>100 ms stutter counts), and per-frame `frametimes.csv` (PortWatch Lab compatible)
+//!   into `LARP_BENCH_DIR` / `VICTORY_BENCH_DIR` (always outside any source repository), then exits cleanly.
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Default seconds at the start omitted from frame-rate statistics (boot, menus,
+/// and post-menu settle) when the run is at least twice this length.
+pub const SKIPPED_SECONDS: f64 = 65.0;
+
+/// Seconds from the title's first input poll during which Enter / A is pulsed
+/// once a second to advance past start screens and menus into gameplay.
+/// Ends cleanly before [`SKIPPED_SECONDS`] so synthetic menu presses never
+/// contaminate the measured window.
+const ENTER_SECONDS: std::ops::Range<f64> = 5.0..55.0;
+
+/// Second from the title's first input poll at which the deterministic movement
+/// route begins (after a short settle gap following [`ENTER_SECONDS`]).
+const ROUTE_START_SECONDS: f64 = 60.0;
+
+/// Reads a `LARP_*` environment variable with fallback to the legacy `VICTORY_*` name.
+pub fn env_var(larp_key: &str, victory_key: &str) -> Option<String> {
+    std::env::var(larp_key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var(victory_key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+}
+
+/// Deterministic input route executed during automated gameplay benchmarks
+/// (`LARP_BENCH_ROUTE=idle|orbit|walk`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Route {
+    /// No movement after startup Enter pulses (legacy standing measurement).
+    #[default]
+    Idle,
+    /// Continuous camera sweep + alternating forward/back strafe (16 s cycle).
+    Orbit,
+    /// Walking, sprinting, strafing, and camera sweeps (24 s cycle).
+    Walk,
+}
+
+impl Route {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Orbit => "orbit",
+            Self::Walk => "walk",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "orbit" => Self::Orbit,
+            "walk" => Self::Walk,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Whether this process is running an automated benchmark (`LARP_BENCH=rt|nort`).
+pub fn running() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        env_var("LARP_BENCH", "VICTORY_BENCH")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "rt" | "nort"))
+    })
+}
+
+/// How long the benchmark runs in minutes (`LARP_BENCH_MINUTES`, default 5, 1..=240).
+pub fn minutes() -> u64 {
+    static MINS: OnceLock<u64> = OnceLock::new();
+    *MINS.get_or_init(|| {
+        env_var("LARP_BENCH_MINUTES", "VICTORY_BENCH_MINUTES")
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|m| (1..=240).contains(m))
+            .unwrap_or(5)
+    })
+}
+
+/// Seconds omitted from the start of frame-rate statistics
+/// (`LARP_BENCH_SKIP_SEC`, default [`SKIPPED_SECONDS`], 0..=600).
+pub fn skipped_seconds() -> f64 {
+    static SKIP: OnceLock<f64> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        env_var("LARP_BENCH_SKIP_SEC", "VICTORY_BENCH_SKIP_SEC")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && (0.0..=600.0).contains(s))
+            .unwrap_or(SKIPPED_SECONDS)
+    })
+}
+
+/// Selected deterministic input route (`LARP_BENCH_ROUTE`, default `idle`).
+pub fn route() -> Route {
+    static ROUTE: OnceLock<Route> = OnceLock::new();
+    *ROUTE.get_or_init(|| {
+        env_var("LARP_BENCH_ROUTE", "VICTORY_BENCH_ROUTE")
+            .map(|v| Route::parse(&v))
+            .unwrap_or_default()
+    })
+}
+
+/// Frame clock interval override in milliseconds (`LARP_FRAME_INTERVAL_MS` or
+/// `VICTORY_FRAME_INTERVAL_MS`, `0` = uncapped / no wait, `0..=1000`).
+pub fn frame_interval_override_ms() -> Option<f64> {
+    static OVERRIDE: OnceLock<Option<f64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        env_var("LARP_FRAME_INTERVAL_MS", "VICTORY_FRAME_INTERVAL_MS")
+            .and_then(|v| parse_interval_ms(&v))
+    })
+}
+
+pub fn parse_interval_ms(spec: &str) -> Option<f64> {
+    spec.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))
+}
+
+/// Whether Enter / A is held down at `seconds` (brief 150 ms pulse once per second).
+fn enter_down(seconds: f64) -> bool {
+    ENTER_SECONDS.contains(&seconds) && seconds.fract() < 0.15
+}
+
+/// Virtual key codes driven at `seconds` for `route`.
+pub fn route_keys(route: Route, seconds: f64) -> Vec<u8> {
+    if enter_down(seconds) {
+        return vec![0x0D];
+    }
+    if seconds < ROUTE_START_SECONDS {
+        return Vec::new();
+    }
+    let t = seconds - ROUTE_START_SECONDS;
+    match route {
+        Route::Idle => Vec::new(),
+        Route::Orbit => {
+            let phase = t.rem_euclid(16.0);
+            if phase < 4.0 {
+                vec![b'L']
+            } else if phase < 8.0 {
+                vec![b'W', b'L']
+            } else if phase < 12.0 {
+                vec![b'J']
+            } else {
+                vec![b'S', b'J']
+            }
+        }
+        Route::Walk => {
+            let phase = t.rem_euclid(24.0);
+            if phase < 4.0 {
+                vec![b'W']
+            } else if phase < 8.0 {
+                vec![b'W', 0x10, b'L']
+            } else if phase < 12.0 {
+                vec![b'W', b'D']
+            } else if phase < 16.0 {
+                vec![b'L', b'I']
+            } else if phase < 20.0 {
+                vec![b'W', 0x10, b'J']
+            } else {
+                vec![b'S', b'A']
+            }
+        }
+    }
+}
+
+fn bench_elapsed() -> f64 {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    SINCE.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// Virtual key codes currently driven by the automated benchmark.
+pub fn synthetic_keys() -> Vec<u8> {
+    if !running() {
+        return Vec::new();
+    }
+    route_keys(route(), bench_elapsed())
+}
+
+/// Presented frame intervals in seconds.
+#[derive(Default)]
+pub struct Recorder {
+    frames: Vec<f64>,
+}
+
+/// Aggregated frame-rate and frametime distribution statistics over the measured gameplay window.
+#[derive(Debug, PartialEq)]
+pub struct Summary {
+    pub seconds: f64,
+    pub frames: usize,
+    pub average: f64,
+    pub median_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub worst_ms: f64,
+    pub low_1pct: f64,
+    pub low_01pct: f64,
+    pub stutters_50ms: usize,
+    pub stutters_100ms: usize,
+    pub lowest: f64,
+    pub highest: f64,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let idx = ((sorted.len() as f64 * p) as usize).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+impl Recorder {
+    pub fn add(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.frames.push(seconds);
+        }
+    }
+
+    fn measured_slice(&self, skip_secs: f64) -> Option<&[f64]> {
+        let total: f64 = self.frames.iter().sum();
+        let skip = if skip_secs > 0.0 && total >= 2.0 * skip_secs - 10.0 {
+            skip_secs
+        } else {
+            0.0
+        };
+        let mut at = 0.0;
+        let first = self.frames.iter().position(|dt| {
+            at += dt;
+            at > skip
+        })?;
+        let frames = &self.frames[first..];
+        (!frames.is_empty()).then_some(frames)
+    }
+
+    pub fn measured_frames_ms(&self) -> Vec<f64> {
+        self.measured_frames_ms_with_skip(skipped_seconds())
+    }
+
+    pub fn measured_frames_ms_with_skip(&self, skip_secs: f64) -> Vec<f64> {
+        self.measured_slice(skip_secs)
+            .map(|slice| slice.iter().map(|dt| dt * 1000.0).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn summary(&self) -> Option<Summary> {
+        self.summary_with_skip(skipped_seconds())
+    }
+
+    pub fn summary_with_skip(&self, skip_secs: f64) -> Option<Summary> {
+        let frames = self.measured_slice(skip_secs)?;
+        let seconds: f64 = frames.iter().sum();
+        if seconds <= 0.0 {
+            return None;
+        }
+        let average = frames.len() as f64 / seconds;
+        let mut sorted = frames.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let median_ms = sorted[sorted.len() / 2] * 1000.0;
+        let p95 = percentile_sorted(&sorted, 0.95);
+        let p99 = percentile_sorted(&sorted, 0.99);
+        let p999 = percentile_sorted(&sorted, 0.999);
+        let worst = *sorted.last()?;
+        let stutters_50ms = frames.iter().filter(|&&dt| dt > 0.050).count();
+        let stutters_100ms = frames.iter().filter(|&&dt| dt > 0.100).count();
+        let (mut lowest, mut highest) = (f64::INFINITY, 0.0f64);
+        let (mut span, mut count) = (0.0, 0u32);
+        for dt in frames {
+            span += dt;
+            count += 1;
+            if span >= 1.0 {
+                let fps = f64::from(count) / span;
+                lowest = lowest.min(fps);
+                highest = highest.max(fps);
+                (span, count) = (0.0, 0);
+            }
+        }
+        if highest == 0.0 {
+            (lowest, highest) = (average, average);
+        }
+        Some(Summary {
+            seconds,
+            frames: frames.len(),
+            average,
+            median_ms,
+            p95_ms: p95 * 1000.0,
+            p99_ms: p99 * 1000.0,
+            p999_ms: p999 * 1000.0,
+            worst_ms: worst * 1000.0,
+            low_1pct: 1.0 / p99,
+            low_01pct: 1.0 / p999,
+            stutters_50ms,
+            stutters_100ms,
+            lowest,
+            highest,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_window_of_a_long_run_is_left_out() {
+        let mut r = Recorder::default();
+        (0..65).for_each(|_| r.add(1.0));
+        (0..3000).for_each(|_| r.add(0.02));
+        (0..300).for_each(|_| r.add(0.1));
+        let s = r.summary_with_skip(65.0).expect("summary");
+        assert_eq!(s.frames, 3300);
+        assert!((s.seconds - 90.0).abs() < 1e-6);
+        assert!((s.median_ms - 20.0).abs() < 1e-6);
+        assert!((s.p99_ms - 100.0).abs() < 1e-6);
+        assert!((s.low_1pct - 10.0).abs() < 1e-6);
+        assert!((s.low_01pct - 10.0).abs() < 1e-6);
+        assert_eq!(s.stutters_50ms, 300);
+        assert_eq!(s.stutters_100ms, 0);
+        assert_eq!(r.measured_frames_ms_with_skip(65.0).len(), 3300);
+    }
+
+    #[test]
+    fn enter_pulses_end_strictly_before_measurement_skip() {
+        const {
+            assert!(ENTER_SECONDS.end < ROUTE_START_SECONDS);
+            assert!(ROUTE_START_SECONDS < SKIPPED_SECONDS);
+        }
+        assert!(!enter_down(4.9));
+        assert!(enter_down(5.05));
+        assert!(enter_down(54.05));
+        assert!(!enter_down(55.05));
+    }
+
+    #[test]
+    fn routes_and_interval_parsing_work() {
+        assert_eq!(route_keys(Route::Orbit, 61.0), vec![b'L']);
+        assert_eq!(route_keys(Route::Orbit, 65.0), vec![b'W', b'L']);
+        assert_eq!(route_keys(Route::Walk, 65.0), vec![b'W', 0x10, b'L']);
+        assert_eq!(parse_interval_ms("0"), Some(0.0));
+        assert_eq!(parse_interval_ms("16.667"), Some(16.667));
+        assert_eq!(parse_interval_ms("-1"), None);
+        assert_eq!(parse_interval_ms("1001"), None);
+    }
+}

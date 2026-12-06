@@ -5,6 +5,7 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 
+pub mod bench;
 pub mod config;
 pub mod i18n;
 pub mod logging;

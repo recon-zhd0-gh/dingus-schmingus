@@ -49,11 +49,21 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
+    let interval = match larp_core::bench::frame_interval_override_ms() {
+        Some(ms) => {
+            let over = Duration::from_secs_f64(ms / 1000.0);
+            tracing::info!(?over, requested_us = length, "frame interval: overridden by LARP_FRAME_INTERVAL_MS");
+            over
+        }
+        None => {
+            let requested = match length {
+                0 => SIXTIETH,
+                us => Duration::from_micros(u64::from(us)),
+            };
+            tracing::info!(interval = ?requested, "frame interval: asked by the title");
+            requested
+        }
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -70,6 +80,9 @@ pub(crate) extern "system" fn set_interval(
 
 /// The clock's interval now (a sixtieth before the title set one).
 fn clock_interval() -> Duration {
+    if let Some(ms) = larp_core::bench::frame_interval_override_ms() {
+        return Duration::from_secs_f64(ms / 1000.0);
+    }
     clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
@@ -101,10 +114,16 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
+    if larp_core::bench::frame_interval_override_ms().is_some_and(|ms| ms <= 0.0) {
+        let tick = last(kind).load(Ordering::Relaxed) + 1;
+        return (tick, Duration::ZERO);
+    }
     let mut clock = clock();
+    let default_interval = larp_core::bench::frame_interval_override_ms()
+        .map_or(SIXTIETH, |ms| Duration::from_secs_f64(ms / 1000.0));
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: default_interval,
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();

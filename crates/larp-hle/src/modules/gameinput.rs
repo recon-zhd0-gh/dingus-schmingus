@@ -1666,6 +1666,8 @@ mod host {
     }
 
     /// Keys held down while our process has focus, none without it.
+    /// In automated benchmark mode, synthetic keys from [`larp_core::bench::synthetic_keys`]
+    /// are injected regardless of focus.
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = Vec::new();
         if focused() {
@@ -1677,6 +1679,11 @@ mod host {
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             down.extend(held);
+        }
+        for vk in larp_core::bench::synthetic_keys() {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
         }
         down.into_iter()
             .map(|vk| KeyState {
