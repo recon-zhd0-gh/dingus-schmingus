@@ -337,11 +337,12 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
 /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
 /// every crate in the process: in diagnostics builds [`Counting`] stands in
-/// front of the system's heap. The memory map's "process heap segments"
-/// hold the blocks under about half a megabyte of ours, of the graphics
-/// runtime and of the driver alike (3.5 GB in one run's gameplay, growing by
-/// some 2 MB a frame, and nothing said whose): this says which part is
-/// ours. Bigger blocks are allocations of their own in the map.
+/// front of the binary's allocator (mimalloc, whose arenas the memory map
+/// lists among the other private allocations of 1 MB and more). The map's
+/// "process heap segments" hold the graphics runtime's and the driver's
+/// blocks (before mimalloc, ours too: 3.5 GB in one run's gameplay, growing
+/// by some 2 MB a frame, and nothing said whose): this says which part is
+/// ours.
 static OWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// The class of [`OWN`] a block of `size` bytes counts in.
@@ -401,16 +402,18 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The system's allocator with every block counted in [`OWN`] (two atomic
-/// additions per allocation and per release: diagnostics builds only).
-struct Counting;
+/// An allocator with every block counted in [`OWN`] (two atomic additions
+/// per allocation and per release: diagnostics builds only). The `larp`
+/// binary makes it its global allocator around mimalloc; a library never
+/// does, so the binary alone picks what stands behind it.
+pub struct Counting<A>(pub A);
 
-// SAFETY: every call goes to the system's allocator unchanged; only
-// counters are kept beside it.
-unsafe impl std::alloc::GlobalAlloc for Counting {
+// SAFETY: every call goes to the inner allocator unchanged; only counters
+// are kept beside it.
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { self.0.alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -420,7 +423,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { self.0.alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -432,12 +435,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { self.0.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = unsafe { self.0.realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -447,9 +450,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         moved
     }
 }
-
-#[global_allocator]
-static HEAP: Counting = Counting;
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
@@ -1576,4 +1576,40 @@ fn log_threads(frames: f64) {
         fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
         100.0 * fence[6] as f64 / fence[4].max(1) as f64,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Counting, OWN};
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// A block through [`Counting`] moves the [`OWN`] counters with it:
+    /// bytes and blocks of the size class rise while the block is alive,
+    /// and a full cycle of alloc, realloc and dealloc returns every
+    /// counter to its baseline.
+    #[test]
+    fn counting_allocator_moves_the_own_counters_and_returns_them() {
+        let counting = Counting(std::alloc::System);
+        let base: Vec<u64> = OWN.iter().map(|c| c.load(Relaxed)).collect();
+        let small = Layout::from_size_align(0x800, 8).unwrap();
+        let grown = Layout::from_size_align(0x2_000, 8).unwrap();
+        // SAFETY: the layout is sized and aligned, and the block is freed
+        // with the layout it was last made with.
+        let at = unsafe { counting.alloc(small) };
+        assert!(!at.is_null());
+        assert_eq!(OWN[0].load(Relaxed), base[0] + 0x800);
+        assert_eq!(OWN[4].load(Relaxed), base[4] + 1);
+        // SAFETY: `at` came from `counting` with layout `small`.
+        let moved = unsafe { counting.realloc(at, small, grown.size()) };
+        assert!(!moved.is_null());
+        assert_eq!(OWN[0].load(Relaxed), base[0]);
+        assert_eq!(OWN[1].load(Relaxed), base[1] + 0x2_000);
+        assert_eq!(OWN[4].load(Relaxed), base[4]);
+        assert_eq!(OWN[5].load(Relaxed), base[5] + 1);
+        // SAFETY: `moved` came from `counting` with the grown layout.
+        unsafe { counting.dealloc(moved, grown) };
+        let now: Vec<u64> = OWN.iter().map(|c| c.load(Relaxed)).collect();
+        assert_eq!(now, base);
+    }
 }
