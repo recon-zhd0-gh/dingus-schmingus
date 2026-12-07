@@ -158,15 +158,21 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
+/// (and after [`HELD`] where none begins). `None`: the system reports none,
+/// or no host is made yet (the frame line's telemetry asks too, and must
+/// not make one).
 fn look() -> (Option<Figures>, u64) {
+    // Before the look is kept: a later caller with a host gets its own.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -479,5 +485,43 @@ mod tests {
         assert!(should_share_for_budget(12 * GB - 1));
         assert!(!should_share_for_budget(12 * GB));
         assert!(!should_share_for_budget(16 * GB));
+    }
+
+    /// A host-less look keeps nothing: it returns `(None, 0)` before the
+    /// LOOK cache, `PLACED_SINCE` and the counters are touched, so a later
+    /// caller with a host (may_place, may_grow, pager::lower_budget) is
+    /// never served a poisoned `(None, 0)`, and the frame line's telemetry
+    /// never makes a host. The host is made once per process: the test is
+    /// gated on none being made, and re-checked after the look (another
+    /// test on another thread may make one while this runs).
+    #[test]
+    fn a_host_less_look_keeps_nothing() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host_if_initialized().is_some() {
+            return;
+        }
+        let kept = |l: &super::Look| {
+            (
+                l.frame,
+                l.at,
+                l.figures.map(|f| (f.budget, f.system, f.used)),
+                l.heaps,
+                l.spares,
+            )
+        };
+        let before =
+            kept(&super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let placed = super::PLACED_SINCE.load(Relaxed);
+        let looks = super::COUNT[super::LOOKS].load(Relaxed);
+        let got = super::look();
+        assert!(got.0.is_none() && got.1 == 0, "a host-less look: {got:?}");
+        if crate::host::host_if_initialized().is_some() {
+            return;
+        }
+        let after =
+            kept(&super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        assert_eq!(after, before, "the host-less look kept its look");
+        assert_eq!(super::PLACED_SINCE.load(Relaxed), placed);
+        assert_eq!(super::COUNT[super::LOOKS].load(Relaxed), looks);
     }
 }

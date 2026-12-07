@@ -1956,10 +1956,18 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+/// The host GPU cell, set once by [`host`] for the process's life.
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+/// What `cell` holds, once something set it; `None` before that. Reading
+/// the cell never makes its contents.
+fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+    cell.get().and_then(Option::as_ref)
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -1968,6 +1976,13 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The host GPU, if something else has made it; `None` while none is made.
+/// The debug and diagnostics telemetry reads it this way, so logging never
+/// creates the device (nor its adapter lines).
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    initialized(&HOST)
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
