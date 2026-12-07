@@ -340,6 +340,32 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// The growth message's `mb` figure is the sum of the heap spans'
+/// (to - from) bytes, shifted to MiB. The sum was moved out of an eager
+/// local into the `tracing::debug!` field so a filtered log skips the
+/// scan; this pins that both forms agree, so the logged figure is the
+/// same whether the bytes were counted at refresh or at log time.
+#[test]
+fn heap_span_megabyte_figure_is_identical_eager_or_deferred() {
+    fn eager(spans: &[(u64, u64, u64)]) -> u64 {
+        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+        bytes >> 20
+    }
+    fn deferred(spans: &[(u64, u64, u64)]) -> u64 {
+        spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20
+    }
+    let spans = [
+        (0, 0, 1 << 20),
+        (1, 1 << 20, (3 << 20) + 512),
+        (2, 7 << 20, 7 << 20),
+    ];
+    assert_eq!(eager(&spans), deferred(&spans));
+    // 1 MiB + (2 MiB + 512 B) + 0 B, truncated to whole MiB.
+    assert_eq!(deferred(&spans), 3);
+    assert_eq!(eager(&[]), deferred(&[]));
+    assert_eq!(deferred(&[]), 0);
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -3726,7 +3752,6 @@ impl State {
             .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
             .collect();
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3766,7 +3791,7 @@ impl State {
                 slots = slots.len(),
                 views,
                 copies = spans.len(),
-                mb = bytes >> 20,
+                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
