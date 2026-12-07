@@ -558,7 +558,10 @@ mod tests {
         let mut sum = 0usize;
         for _ in 0..SET_ITERS {
             let p = utf16.as_ptr();
+            // SAFETY: utf16 is a valid NUL-terminated local Vec<u16>, so scanning up to
+            // the trailing 0 stays within the allocation and len is in-bounds.
             let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+            // SAFETY: p points to len initialized u16 elements inside utf16.
             let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
             sum = sum.wrapping_add(s.len());
         }
