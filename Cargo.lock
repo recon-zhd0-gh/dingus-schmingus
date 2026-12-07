@@ -232,6 +232,7 @@ version = "2.0.0-alpha.3"
 dependencies = [
  "anyhow",
  "thiserror",
+ "tracing",
  "tracing-subscriber",
 ]
 
