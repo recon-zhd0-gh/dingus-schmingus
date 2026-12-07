@@ -7319,6 +7319,22 @@ impl Host {
         }
     }
 
+    /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
+    /// work so [`Host::copy_queue`] can advance and signal concurrently with
+    /// CPU submission preparation. Called under the submission lock, as
+    /// [`Host::copy_send`] is.
+    fn signal_copies(&self) {
+        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // SAFETY: our queue and its fence.
+            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            }
+            self.copy_sent.store(value, Ordering::Release);
+            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -7329,15 +7345,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
-            }
-            self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
-        }
+        self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -9979,6 +9987,10 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Signal the copy fence immediately after all copy uploads for this
+        // submission are sent so the copy queue completes and signals
+        // concurrently with sparse/card_before/Touch::of prep work.
+        self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -15071,5 +15083,37 @@ mod ram_leak_and_telemetry_tests {
     fn format_ram_commit_includes_mb_and_gib() {
         let line = format_ram_commit(4096u64 << 20, 5120u64 << 20);
         assert_eq!(line, "RAM 4096 MB (4.00 GiB), commit 5120 MB (5.00 GiB)");
+    }
+}
+
+#[cfg(test)]
+mod copy_fence_signal_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::COPIES_UNSIGNALLED;
+
+    /// The early copy-fence signal ([`crate::host::Host::signal_copies`],
+    /// called at the end of a submission's copy uploads as well as from
+    /// [`crate::host::Host::behind_copies`]) keeps the swap-guarded scheme:
+    /// the claim of signalling is taken exactly once per batch of copies,
+    /// so a second caller between the early signal and the execute-phase
+    /// wait is a no-op until the next batch re-arms the guard, and that
+    /// later signal covers whatever was queued in between.
+    #[test]
+    fn copy_signal_guard_is_claimed_once_per_batch() {
+        COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
+        // Nothing sent: no claim fires.
+        assert!(!COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed));
+        // A batch of copies is sent: exactly one claim fires.
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        assert!(COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed));
+        // The claim is consumed: a second caller (behind_copies right after
+        // the early signal) signals nothing for the same batch.
+        assert!(!COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed));
+        // The next batch re-arms the guard, covered by a later signal.
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        assert!(COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed));
+        // Leave the guard clean for other tests.
+        COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
     }
 }
