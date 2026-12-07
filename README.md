@@ -44,7 +44,7 @@
 | **2-Stage Unattended Benchmark & `frametimes.csv`** | ✅ | `LARP_BENCH=nort\|rt`, `LARP_BENCH_ROUTE=orbit\|walk`, `LARP_FRAME_INTERVAL_MS=0` |
 | **Automated Clean-Room & Unit Tests (`cargo test`)** | ✅ | 400+ unit tests, zero game files required; enforced in Windows CI |
 | **Stability, RAM/VRAM Budget & Async Audio Offload** | ✅ | 4 GiB byteviews guard, D3D12MA dynamic spare shedding, 12 GB alias budget, bounded host RAM, async APU/DSP workers |
-| **Render Fidelity & 1%-Low Stutter Reduction** | ✅ | External-upscaler TAA bypass, drawn-PSO residency with commit guard, `barriers::dedup_kept`, HW RT immutable BLAS sharing |
+| **Render Fidelity & 1%-Low Stutter Reduction** | ✅ | Title TAA honored under external upscalers (no automatic bypass), drawn-PSO residency with commit guard, `barriers::dedup_kept`, HW RT immutable BLAS sharing |
 | **Tagged Release Packages (Fat-LTO + SHA-256)** | ✅ | Automated `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`) releases with `SHA256SUMS.txt` |
 
 ---
