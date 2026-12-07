@@ -1,4 +1,4 @@
-![dingus-schmingus logo](docs/logo.svg)
+
 
 # dingus-schmingus (v2)
 
