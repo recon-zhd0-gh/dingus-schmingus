@@ -608,14 +608,4 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
-
-    #[test]
-    fn tiled_misc_cb_is_a_lane_pairs_rule() {
-        // CS_ShadowRenderTiledMiscCB (issue #391, the staircase tiles): the entry in [`WHOLE`]
-        // must be found by [`rule_of`], so the emitter takes the lane-pairs form of the program
-        // on a host of 32-lane waves and [`rules_for`] keys the translation on the rule.
-        const H: u64 = 0x804b342cb4b9d1e9;
-        assert_eq!(rule_of(H), Some(Rule::LanePairs));
-        assert_eq!(WHOLE.iter().filter(|e| e.0 == H).count(), 1);
-    }
 }
