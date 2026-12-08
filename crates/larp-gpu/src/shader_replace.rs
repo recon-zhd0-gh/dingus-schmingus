@@ -662,6 +662,18 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Reads NVIDIA driver metadata only if the host D3D12 device is already
+/// initialized. Offline `larp translate` runs without a host device and must
+/// not lazily initialize D3D12 here, because host creation mutates the
+/// process-wide `HOST_MAX_WAVE` mid-run (gamingwithhomie/larp#3238). An
+/// unset or empty cell reads as `None` without ever creating the device.
+fn initialized_nvidia_shadow_info<T>(
+    cell: &std::sync::OnceLock<Option<T>>,
+    inspect: impl FnOnce(&T) -> Option<u32>,
+) -> Option<u32> {
+    crate::host::initialized(cell).and_then(inspect)
+}
+
 /// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
 /// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
 /// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
@@ -674,7 +686,9 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
         Some("0") => return true,
         _ => {}
     }
-    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
+    let Some(version) =
+        initialized_nvidia_shadow_info(crate::host::host_cell(), |h| h.nvidia_driver_version())
+    else {
         return false;
     };
     if (61600..62100).contains(&version) {
@@ -948,5 +962,41 @@ mod tests {
         // two levels up, as before.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
         assert_eq!(super::candidates(&explicit)[2], target.join("shader-replace"));
+    }
+
+    #[test]
+    fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
+        use std::sync::OnceLock;
+
+        // Unset cell: the inspect closure must never run, the cell must stay
+        // empty, and the read must report no driver version — which makes
+        // `skip_nvidia_shadow_oom` fall back to `false` (replacement applied)
+        // instead of lazily creating the host D3D12 device mid-translate.
+        let uninitialized: OnceLock<Option<u32>> = OnceLock::new();
+        let mut called = false;
+        let info = super::initialized_nvidia_shadow_info(&uninitialized, |&v| {
+            called = true;
+            Some(v)
+        });
+        assert!(!called);
+        assert!(uninitialized.get().is_none());
+        assert_eq!(info, None);
+
+        // Set-but-empty cell: same contract — nothing is read, nothing is made.
+        let empty: OnceLock<Option<u32>> = OnceLock::new();
+        let _ = empty.set(None);
+        let mut called_empty = false;
+        let info = super::initialized_nvidia_shadow_info(&empty, |&v| {
+            called_empty = true;
+            Some(v)
+        });
+        assert!(!called_empty);
+        assert_eq!(info, None);
+
+        // Initialized cell: the value is read through unchanged.
+        let initialized: OnceLock<Option<u32>> = OnceLock::new();
+        let _ = initialized.set(Some(61714));
+        let info = super::initialized_nvidia_shadow_info(&initialized, |&v| Some(v));
+        assert_eq!(info, Some(61714));
     }
 }

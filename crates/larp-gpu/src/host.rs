@@ -1959,9 +1959,14 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// The host GPU cell, set once by [`host`] for the process's life.
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// The host GPU cell, for callers that must not create the device.
+pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
+    &HOST
+}
+
 /// What `cell` holds, once something set it; `None` before that. Reading
 /// the cell never makes its contents.
-fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
     cell.get().and_then(Option::as_ref)
 }
 
