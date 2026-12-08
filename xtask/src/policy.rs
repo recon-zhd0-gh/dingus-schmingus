@@ -11,9 +11,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// Regular source files stay capped at 768 KiB (`larp-gpu/src/host.rs` is ~650 KiB).
+// Regular source files stay capped at 1 MiB (`larp-gpu/src/host.rs` is ~730 KiB).
 // Open-source GPL-3.0 HLSL replacement shaders under `shaders/replace/` may reach 4 MiB.
-const MAX_FILE_SIZE: usize = 768 * 1024;
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_SHADER_REPLACE_SIZE: usize = 4 * 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 const MAX_HEX_LITERAL_RUN: usize = 1024;
@@ -271,7 +271,7 @@ mod tests {
         assert!(!check("assets/tex.dds", b"DDS \x7c\0\0\0").is_empty());
         assert!(!check("notes.txt", b"MZ\x90\0").is_empty());
         assert!(!check("data.bin", b"hello").is_empty());
-        assert!(!check("a.rs", &vec![b'a'; 800 * 1024]).is_empty());
+        assert!(!check("a.rs", &vec![b'a'; 1100 * 1024]).is_empty());
     }
 
     #[test]

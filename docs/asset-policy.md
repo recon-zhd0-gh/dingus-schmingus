@@ -8,5 +8,5 @@ Every pull request, CI run, and local commit (via `cargo xtask install-hooks`) r
 
 - **Zero binary exceptions (`EXCEPTIONS = []`):** Any file containing NUL bytes or binary magic signatures (`MZ`, `DXBC`, `DDS `, `RIFF`, `PK`, `7z`, `PDB`, etc.) is refused.
 - **BCPack tables are strictly external (`bcpack-tables*` refused by name):** The BCPack rANS/dictionary table file is never committed. Provide it externally via `LARP_BCPACK_TABLES`, `VICTORY_BCPACK_TABLES`, beside the executable, or in `%LOCALAPPDATA%\dingus\bcpack-tables.bin`.
-- **Size and anti-smuggling limits:** Regular source files are capped at 768 KiB; open-source GPL-3.0 HLSL replacement shaders under `shaders/replace/` are capped at 4 MiB and checked for binary content and encoded-blob smuggling.
+- **Size and anti-smuggling limits:** Regular source files are capped at 1 MiB; open-source GPL-3.0 HLSL replacement shaders under `shaders/replace/` are capped at 4 MiB and checked for binary content and encoded-blob smuggling.
 - **Runtime enforcement (`larp_core::ensure_outside_repo`):** Caches, logs, captures, and benchmark outputs (`bench_stats.txt`, `frametimes.csv`, `screenshot.png`) refuse any destination inside a workspace containing `.larp-root` or `.victory-root`.
