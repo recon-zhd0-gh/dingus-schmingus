@@ -25,6 +25,7 @@ mod texheap;
 mod barriers;
 mod bench;
 mod byteviews;
+mod cold_skip;
 mod pix;
 mod made;
 mod heaps;
@@ -211,3 +212,10 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// A switch that is on by default unless disabled (`0`, `off`, `false`, or `no`).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
