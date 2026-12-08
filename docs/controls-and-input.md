@@ -36,7 +36,10 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Full-Res Backbuffer Screenshot** | **`F12`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+
+- **Screenshots (`F12`):** Press `F12` at any time (with either KB+M or a controller active, with or without the `F9`/`F10` overlays visible) to capture the full-resolution D3D12 swapchain backbuffer losslessly to `%LOCALAPPDATA%\larp\screenshots\larp-YYYYMMDD-HHMMSS.png` (override via `LARP_SCREENSHOT_DIR`).
 
 ### Optional Vehicle Controls (off by default)
 - **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
