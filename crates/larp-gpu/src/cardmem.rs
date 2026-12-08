@@ -231,7 +231,7 @@ pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
     match figures {
         Some(f) if f.used <= f.target() => {
             let headroom = f.target().saturating_sub(f.used);
-            ((headroom / 2 / crate::texheap::BLOCK) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
+            ((headroom / 2 / crate::texheap::block_size()) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
         _ => SPARES_TIGHT,
     }
@@ -251,7 +251,7 @@ pub(crate) fn spare_blocks_with_hysteresis(figures: Option<Figures>, current: us
         return SPARES_TIGHT;
     }
     let headroom = f.target().saturating_sub(f.used);
-    let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / crate::texheap::BLOCK) as usize)
+    let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / crate::texheap::block_size()) as usize)
         .clamp(SPARES_TIGHT, SPARES_ROOM);
     if padded < current { padded } else { current }
 }
@@ -568,7 +568,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
