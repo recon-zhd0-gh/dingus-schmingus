@@ -20,7 +20,7 @@ const MAX_HEX_LITERAL_RUN: usize = 1024;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "views",
-    "interface", "ps1", "cmd", "bat", "sh", "py", "cs", "cpp", "h", "def", "ini", "ftl", "svg",
+    "interface", "ps1", "cmd", "bat", "sh", "py", "cs", "c", "cpp", "h", "def", "ini", "ftl", "svg",
 ];
 
 const ALLOWED_NAMES: &[&str] = &[
