@@ -14525,6 +14525,7 @@ impl Meter {
 /// `back` into `COPY_DEST` only when `overlay_shown` is true, and
 /// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
 /// overlay ran) or directly from `state` (otherwise).
+#[cfg(test)]
 fn present_back_end_transitions(
     state: D3D12_RESOURCE_STATES,
     overlay_shown: bool,
@@ -14532,17 +14533,49 @@ fn present_back_end_transitions(
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
     Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
 ) {
-    if overlay_shown {
-        let to_overlay =
-            (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
-        // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
-        let to_present = Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
-        (to_overlay, to_present)
+    let (to_overlay, to_screenshot, to_present) =
+        present_back_end_transitions_with_screenshot(state, overlay_shown, false);
+    debug_assert!(to_screenshot.is_none());
+    (to_overlay, to_present)
+}
+
+/// Computes the swap-chain back buffer's end-of-present transitions around
+/// `overlay::record` and optional full-res screenshot readback:
+/// `(to_overlay, to_screenshot, to_present)`.
+fn present_back_end_transitions_with_screenshot(
+    state: D3D12_RESOURCE_STATES,
+    overlay_shown: bool,
+    screenshot: bool,
+) -> (
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+) {
+    let to_overlay = if overlay_shown {
+        (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST))
     } else {
-        let to_present =
-            (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT));
-        (None, to_present)
-    }
+        None
+    };
+    // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
+    let after_overlay = if overlay_shown {
+        D3D12_RESOURCE_STATE_COPY_DEST
+    } else {
+        state
+    };
+    let to_screenshot = if screenshot {
+        (after_overlay != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            .then_some((after_overlay, D3D12_RESOURCE_STATE_COPY_SOURCE))
+    } else {
+        None
+    };
+    let after_screenshot = if screenshot {
+        D3D12_RESOURCE_STATE_COPY_SOURCE
+    } else {
+        after_overlay
+    };
+    let to_present =
+        (after_screenshot != D3D12_RESOURCE_STATE_PRESENT).then_some((after_screenshot, D3D12_RESOURCE_STATE_PRESENT));
+    (to_overlay, to_screenshot, to_present)
 }
 
 #[cfg(test)]
@@ -14593,6 +14626,48 @@ mod present_back_transitions_tests {
                         _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
                     }
                     assert_eq!(shown.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_transitions_capture_after_overlay_and_return_to_present() {
+        for whole in [false, true] {
+            for drawn in [false, true] {
+                for capture in [false, true] {
+                    let state = post_frame_back_state(whole, drawn, capture);
+
+                    // Overlay hidden: move directly from post-frame state to COPY_SOURCE (if needed), then PRESENT.
+                    let (to_overlay, to_shot, to_present) =
+                        present_back_end_transitions_with_screenshot(state, false, true);
+                    assert_eq!(to_overlay, None);
+                    if state == D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        assert_eq!(to_shot, None);
+                    } else {
+                        assert_eq!(to_shot, Some((state, D3D12_RESOURCE_STATE_COPY_SOURCE)));
+                    }
+                    assert_eq!(
+                        to_present,
+                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
+                    );
+
+                    // Overlay shown: move to COPY_DEST, composite overlay, move COPY_DEST -> COPY_SOURCE, then PRESENT.
+                    let (to_overlay, to_shot, to_present) =
+                        present_back_end_transitions_with_screenshot(state, true, true);
+                    if state == D3D12_RESOURCE_STATE_COPY_DEST {
+                        assert_eq!(to_overlay, None);
+                    } else {
+                        assert_eq!(to_overlay, Some((state, D3D12_RESOURCE_STATE_COPY_DEST)));
+                    }
+                    assert_eq!(
+                        to_shot,
+                        Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                    );
+                    assert_eq!(
+                        to_present,
+                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
+                    );
                 }
             }
         }
@@ -15769,7 +15844,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let screenshot = crate::capture::take_screenshot_request();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || screenshot;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
@@ -15856,7 +15932,8 @@ impl Host {
                 })
                 .flatten();
             let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+            let (to_overlay, to_screenshot, to_present) =
+                present_back_end_transitions_with_screenshot(state, overlay_shown, screenshot);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
@@ -15864,6 +15941,15 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // Full-resolution F12 screenshot of `back` after any overlay composite.
+            let screenshot_capture = if screenshot {
+                if let Some((before, after)) = to_screenshot {
+                    list.ResourceBarrier(&[transition(&back, before, after)]);
+                }
+                crate::capture::read_back_screenshot(&self.device, list, &back)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -15912,6 +15998,9 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if let Some((buffer, footprint)) = screenshot_capture {
+                crate::capture::save_screenshot_read_back(&buffer, &footprint);
             }
             if bench_last {
                 crate::bench::finish(bench_shot);
@@ -16313,6 +16402,30 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    /// Returns the adapter's `(VendorId, DeviceId, Description)`.
+    fn dxgi_adapter_identity(&self) -> Option<(u32, u32, String)> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI descriptor query on live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        Some((desc.VendorId, desc.DeviceId, name))
+    }
+
+    /// Whether the active adapter is a Turing or Ampere NVIDIA GPU (no native FP8 Tensor Cores).
+    pub(crate) fn is_pre_ada_nvidia(&self) -> bool {
+        static PRE_ADA: OnceLock<bool> = OnceLock::new();
+        *PRE_ADA.get_or_init(|| {
+            let Some((vendor_id, device_id, name)) = self.dxgi_adapter_identity() else {
+                return false;
+            };
+            is_pre_ada_nvidia_adapter(vendor_id, device_id, &name)
+        })
+    }
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
@@ -16902,6 +17015,15 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// Edge-triggered F12 full-res backbuffer screenshot handler for Win32
+/// window procedures; does not consume the message so menus/handlers stay intact.
+fn maybe_request_screenshot_keydown(message: u32, wparam: usize, lparam: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+    if message == WM_KEYDOWN && wparam == 0x7B && (lparam & (1 << 30)) == 0 {
+        crate::capture::request_screenshot();
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -16911,6 +17033,7 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    maybe_request_screenshot_keydown(message, wparam.0, lparam.0);
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -17292,6 +17415,79 @@ mod ram_leak_and_telemetry_tests {
         .join();
         assert!(joined.is_ok());
     }
+
+    #[test]
+    fn is_pre_ada_nvidia_adapter_identifies_turing_and_ampere_only() {
+        use super::is_pre_ada_nvidia_adapter;
+        for (device_id, name) in [
+            (0x1e04, "NVIDIA GeForce RTX 2080 Ti"),
+            (0x1f08, "NVIDIA GeForce RTX 2060"),
+            (0x20b0, "NVIDIA A100-SXM4-40GB"),
+            (0x20b5, "NVIDIA A100 80GB PCIe"),
+            (0x2182, "NVIDIA GeForce GTX 1660 Ti"),
+            (0x2208, "NVIDIA GeForce RTX 3080 Ti"),
+            (0x2230, "NVIDIA RTX A6000"),
+            (0x2420, "NVIDIA GeForce RTX 3080 Ti Laptop GPU"),
+            (0x2484, "NVIDIA GeForce RTX 3070"),
+            (0x2503, "NVIDIA GeForce RTX 3060"),
+        ] {
+            assert!(is_pre_ada_nvidia_adapter(0x10de, device_id, name), "{device_id:#x} {name}");
+        }
+
+        for (device_id, name) in [
+            (0x2684, "NVIDIA GeForce RTX 4090"),
+            (0x2704, "NVIDIA GeForce RTX 4080"),
+            (0x2782, "NVIDIA GeForce RTX 4070 Ti"),
+            (0x2882, "NVIDIA GeForce RTX 4060"),
+            (0x2b85, "NVIDIA GeForce RTX 5090"),
+            (0x2c05, "NVIDIA GeForce RTX 5070 Ti"),
+        ] {
+            assert!(!is_pre_ada_nvidia_adapter(0x10de, device_id, name), "{device_id:#x} {name}");
+        }
+
+        assert!(!is_pre_ada_nvidia_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
+        assert!(!is_pre_ada_nvidia_adapter(0x8086, 0xe20b, "Intel(R) Arc(TM) B580 Graphics"));
+
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 3080"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 2070 SUPER"));
+        assert!(is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA RTX A5000"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 4080"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA GeForce RTX 5080"));
+        assert!(!is_pre_ada_nvidia_adapter(0x10de, 0, "NVIDIA RTX 4000 Ada Generation"));
+    }
+}
+
+/// Whether `(vendor_id, device_id, description)` identifies a Turing or Ampere NVIDIA GPU
+/// lacking Ada/Blackwell FP8 Tensor Cores.
+pub(crate) fn is_pre_ada_nvidia_adapter(vendor_id: u32, device_id: u32, description: &str) -> bool {
+    if vendor_id != 0x10de {
+        return false;
+    }
+    if device_id != 0 {
+        return matches!(
+            device_id,
+            0x1e00..=0x1fff // Turing TU102/TU104/TU106/TU117
+                | 0x2000..=0x20ff // Ampere GA100/A100
+                | 0x2180..=0x21ff // Turing TU116
+                | 0x2200..=0x22ff // Ampere GA102
+                | 0x2400..=0x25ff // Ampere GA103/GA104/GA106/GA107
+        );
+    }
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL")
+        || upper.contains("RTX 40")
+        || upper.contains("RTX 50")
+        || upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("RTX 20")
+        || upper.contains("RTX 30")
+        || upper.contains("TITAN RTX")
+        || upper.contains("QUADRO RTX")
+        || upper
+            .match_indices("RTX A")
+            .any(|(i, m)| upper.as_bytes().get(i + m.len()).is_some_and(u8::is_ascii_digit))
 }
 
 #[cfg(test)]
@@ -17429,5 +17625,25 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod screenshot_keydown_tests {
+    use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+
+    use super::maybe_request_screenshot_keydown;
+
+    #[test]
+    fn non_repeat_f12_keydown_queues_screenshot_once() {
+        let _ = crate::capture::take_screenshot_request();
+        maybe_request_screenshot_keydown(WM_KEYDOWN, 0x7B, 0);
+        assert!(crate::capture::take_screenshot_request());
+        // Key-repeat bit (bit 30) does not re-queue a screenshot.
+        maybe_request_screenshot_keydown(WM_KEYDOWN, 0x7B, 1 << 30);
+        assert!(!crate::capture::take_screenshot_request());
+        // Non-F12 keys are ignored.
+        maybe_request_screenshot_keydown(WM_KEYDOWN, 0x79, 0);
+        assert!(!crate::capture::take_screenshot_request());
     }
 }
