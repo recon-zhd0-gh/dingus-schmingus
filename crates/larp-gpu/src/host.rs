@@ -13598,6 +13598,7 @@ impl Meter {
             Some(busy),
         );
         crate::overlay::perf::second(busy, copy_mb);
+        let _ = crate::cardmem::figures();
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
