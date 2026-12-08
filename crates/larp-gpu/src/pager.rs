@@ -1201,6 +1201,7 @@ mod tests {
 
     #[test]
     fn small_categories_keep_budget_and_paused_title_may_borrow_up_to_loan() {
+        use super::{PAUSE_LOAN, allows_pause_loan, scale_category_budget};
         const MB: u64 = 1 << 20;
         // Categories <= 32 MiB keep their title budget; larger ones scale down proportionally.
         assert_eq!(scale_category_budget(16 * MB, 2000 * MB, 4000 * MB), 16 * MB);
