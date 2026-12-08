@@ -290,6 +290,30 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+
+    /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits)
+                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
+                        {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -1226,5 +1250,40 @@ impl Writer {
     fn finish(mut self) -> Vec<u8> {
         self.align();
         self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_k_reads_f32_and_i32_constants_through_bitcasts() {
+        let mut m = Module::default();
+        let f = m.f32(1.5f32.to_bits());
+        assert_eq!(m.float_k(f), Some(1.5));
+        // An i32-typed constant reads as the float with its bits.
+        let i = m.i32(2.25f32.to_bits());
+        assert_eq!(m.float_k(i), Some(2.25));
+        // An integer constant of another width is not an f32 bit pattern.
+        let t64 = m.int(64);
+        let wide = m.int_const(t64, 7);
+        assert_eq!(m.float_k(wide), None);
+        // A bitcast of a constant reads through to it; anything else is None.
+        let ty = m.float();
+        m.insts.push(Inst {
+            ty,
+            op: Op::Cast(Cast::Bitcast, i),
+        });
+        let bc = V::Inst((m.insts.len() - 1) as u32);
+        assert_eq!(m.float_k(bc), Some(2.25));
+        m.insts.push(Inst {
+            ty,
+            op: Op::Cast(Cast::FpToUi, f),
+        });
+        let not_bc = V::Inst((m.insts.len() - 1) as u32);
+        assert_eq!(m.float_k(not_bc), None);
+        assert_eq!(m.float_k(V::Global(0)), None);
+        assert_eq!(m.float_k(wide), None);
     }
 }
