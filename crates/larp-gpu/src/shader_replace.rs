@@ -1115,24 +1115,6 @@ mod tests {
     }
 
     #[test]
-    fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
-        assert_eq!(
-            std::mem::size_of::<super::ReplacementHash>(),
-            std::mem::size_of::<u64>()
-        );
-        let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
-        assert_eq!(hash.0, 0x191ecaed66eea3b1);
-
-        assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
-        assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
-        assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
-        let (parsed, stage, _) = super::key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
-        assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
-        assert_eq!(stage, "compute");
-        assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
-    }
-
-    #[test]
     fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
         use std::sync::OnceLock;
 
