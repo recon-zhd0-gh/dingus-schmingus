@@ -7051,6 +7051,8 @@ fn late_line(frames: f64) {
             lw[3] / frames,
         );
         let p = crate::shadow::wide_stats().map(|v| v as f64);
+        #[cfg(feature = "diagnostics")]
+        crate::shadow::cold_skip_log(frames);
         let notes = crate::stall::notes();
         tracing::debug!(
             "  the threads kept for work spread over threads, per frame: calls from the submitting side {:.1}, {:.1} ms \

@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 16] = [
+const RUNTIME_ONLY: [&str; 19] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -65,6 +65,9 @@ const RUNTIME_ONLY: [&str; 16] = [
     "LARP_WARM_MANIFEST",
     "LARP_DYNAMIC_VRAM",
     "LARP_DSP_CONVOLVE",
+    "LARP_DIRTY_4K",
+    "LARP_LIGHT_REFRESH",
+    "LARP_EPOCH_SHIFT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_CAPTURE_"];
@@ -603,6 +606,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
             "LARP_WARM_MANIFEST", "LARP_DYNAMIC_VRAM", "LARP_DSP_CONVOLVE",
+            "LARP_DIRTY_4K", "LARP_LIGHT_REFRESH", "LARP_EPOCH_SHIFT",
             "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX", "Larp_Pipeline_Blobs",
         ];
