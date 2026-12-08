@@ -1973,14 +1973,26 @@ pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if let Some(host) = host {
+        crate::rt::init_empty_fallback(host);
+    }
+    host
+}
+
+/// Whether `desc` describes a software or remote rasterizer (`WARP` / Basic Render Driver).
+pub(crate) fn is_software_desc(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE};
+    let flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    desc.Flags & flags != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
 }
 
 /// The host GPU, if something else has made it; `None` while none is made.
@@ -14389,6 +14401,17 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// Whether the host GPU adapter is a software or remote rasterizer (`WARP`).
+    pub(crate) fn is_software(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| {
+                // SAFETY: plain DXGI descriptor query on a live adapter.
+                unsafe { a.GetDesc1() }.ok()
+            })
+            .is_some_and(|d| is_software_desc(&d))
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
