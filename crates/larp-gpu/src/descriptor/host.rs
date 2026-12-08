@@ -91,6 +91,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Lock-free mirror of the raw `ID3D12Resource` pointer stored in `kept[0..count]`
+    /// (0 = empty), updated under the slot's `kept[index]` lock. Lets `unmake_released`
+    /// skip the 99.99% of non-matching title slots without acquiring 600k+ mutexes.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -538,6 +542,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1213,6 +1220,44 @@ impl HostHeap {
         true
     }
 
+    /// Makes null every title slot that shows one of the resources at `gone` (host copies of textures the
+    /// title released, `super::released`): under the lock every making holds, as [`HostHeap::unmake_shown`]
+    /// does; how many, and how many of them were not counted made.
+    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> [u32; 2] {
+        use windows::core::Interface;
+        if self.sampler {
+            return [0, 0];
+        }
+        let shows = |index: usize| {
+            self.kept[index]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
+        };
+        let mut n = [0, 0];
+        for index in 0..(self.count as usize).min(self.kept.len()).min(self.kept_raw.len()) {
+            let raw = self.kept_raw[index].load(std::sync::atomic::Ordering::Acquire);
+            if raw == 0 || !gone.contains(&raw) {
+                continue;
+            }
+            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)].0.lock().unwrap_or_else(|e| e.into_inner());
+            if !shows(index) {
+                continue;
+            }
+            self.unmake(index as u32);
+            // A slot not counted made keeps what it shows past `unmake`: a null texture view, as the slot
+            // showed a texture (counted apart, `n[1]`).
+            if shows(index) {
+                null_view(self.cpu(index as u32));
+                self.keep(index as u32, None);
+                n[1] += 1;
+            }
+            n[0] += 1;
+        }
+        n
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -1474,12 +1519,20 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+        let idx = index as usize;
+        if let Some(slot) = self.kept.get(idx) {
+            let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut *guard, resource);
+            if let Some(atom) = self.kept_raw.get(idx) {
+                atom.store(raw, std::sync::atomic::Ordering::Release);
+            }
+            drop(guard);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1497,12 +1550,17 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
+        let idx = index as usize;
+        if let Some(slot) = self.kept.get(idx) {
+            let raw = resource.as_raw() as usize;
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            if kept.as_ref().is_some_and(|k| k.as_raw() as usize == raw) {
                 return;
             }
             let old = kept.replace(resource.clone());
+            if let Some(atom) = self.kept_raw.get(idx) {
+                atom.store(raw, std::sync::atomic::Ordering::Release);
+            }
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {

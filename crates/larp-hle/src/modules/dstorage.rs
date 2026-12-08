@@ -551,16 +551,26 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
+/// so Windows never starves animation/world/map decompression behind normal-
+/// priority game or layer threads on 6-core CPUs.
+#[cfg(windows)]
+fn init_worker_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+    };
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
+    unsafe {
+        let current = GetCurrentThread();
+        let _ = SetThreadPriority(current, THREAD_PRIORITY_NORMAL);
+        GetThreadPriority(current)
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
+    let _ = init_worker_priority();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1843,5 +1853,17 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decompression_worker_runs_at_normal_priority() {
+        let prio = std::thread::spawn(init_worker_priority)
+            .join()
+            .expect("worker priority probe thread panicked");
+        assert_eq!(
+            prio,
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+        );
     }
 }
