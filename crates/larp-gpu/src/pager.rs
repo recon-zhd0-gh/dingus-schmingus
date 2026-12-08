@@ -132,6 +132,51 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
+/// The title's pool budget before [`lower_budget`] lowered it; 0 when it did not.
+static OWN_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Whether the title is on a pause menu, the map or a front-end screen (`larp_hle` mousehook),
+/// registered with [`set_paused_probe`].
+static PAUSED: OnceLock<fn() -> bool> = OnceLock::new();
+/// Categories of 32 MiB or less keep their full title budget when the pool budget is lowered.
+const SMALL_CATEGORY: u64 = 32 << 20;
+/// What a hand-out may pass the lowered pool budget by while the title is paused ([`Locked::refuses`]).
+const PAUSE_LOAN: u64 = 384 << 20;
+static LOANS: AtomicU64 = AtomicU64::new(0);
+static LENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+static LOOKED_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOOKED_FROM: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// Whether the title is paused now ([`PAUSED`], asked at most every 200 ms).
+fn paused_now() -> bool {
+    let Some(probe) = PAUSED.get() else { return false };
+    let ms = LOOKED_FROM.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LOOKED.load(Relaxed);
+    if last != 0 && ms < last + 200 {
+        return LOOKED_PAUSED.load(Relaxed);
+    }
+    LOOKED.store(ms, Relaxed);
+    let paused = probe();
+    LOOKED_PAUSED.store(paused, Relaxed);
+    paused
+}
+
+/// Registers the question whether the title is on a pause menu, the map or a front-end screen.
+pub fn set_paused_probe(paused: fn() -> bool) {
+    let _ = PAUSED.set(paused);
+}
+
+fn scale_category_budget(cat: u64, asked: u64, own: u64) -> u64 {
+    if cat <= SMALL_CATEGORY {
+        cat
+    } else {
+        ((u128::from(cat) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
+}
+
+fn allows_pause_loan(used_after: u64, budget: u64, own: u64, paused: bool) -> bool {
+    own != 0 && paused && used_after <= budget.saturating_add(PAUSE_LOAN).min(own)
+}
 /// The arena's start and length, from [`open`].
 static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The length of the reservation [`open`] was given, which the title is told as its windows'
@@ -202,6 +247,7 @@ fn lower_budget() {
         );
         return;
     }
+    let mut protected = 0;
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -210,15 +256,19 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scale_category_budget(c[0], asked, own);
+            if c[0] != 0 && c[0] <= SMALL_CATEGORY {
+                protected += 1;
+            }
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    OWN_BUDGET.store(own, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB ({protected} of 32 MiB or less kept)",
         own >> 20,
         asked >> 20,
         mb(0),
@@ -292,6 +342,50 @@ impl Locked {
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
+    }
+    /// Whether `extra` more bytes pass the pool's budget. While the title is on a pause menu,
+    /// the map, or a front-end screen and the budget was lowered by [`lower_budget`], up to
+    /// [`PAUSE_LOAN`] past it (never past the title's own) is lent so map/menu resources never
+    /// starve on a blue screen.
+    fn refuses(&self, extra: u64) -> bool {
+        let used = self.used().wrapping_add(extra);
+        let budget = self.budget();
+        let now_paused = paused_now();
+        if used <= budget {
+            if LENDING.load(Relaxed) && !now_paused {
+                LENDING.store(false, Relaxed);
+                tracing::info!(
+                    loans = LOANS.load(Relaxed),
+                    in_use_mb = self.used() >> 20,
+                    budget_mb = budget >> 20,
+                    "streamed memory: the pause ended; no more lent past the budget"
+                );
+            }
+            return false;
+        }
+        let own = OWN_BUDGET.load(Relaxed);
+        if !allows_pause_loan(used, budget, own, now_paused) {
+            if LENDING.load(Relaxed) && !now_paused {
+                LENDING.store(false, Relaxed);
+                tracing::info!(
+                    loans = LOANS.load(Relaxed),
+                    in_use_mb = self.used() >> 20,
+                    budget_mb = budget >> 20,
+                    "streamed memory: the pause ended; no more lent past the budget"
+                );
+            }
+            return true;
+        }
+        LOANS.fetch_add(1, Relaxed);
+        if !LENDING.swap(true, Relaxed) {
+            tracing::info!(
+                in_use_mb = self.used() >> 20,
+                budget_mb = budget >> 20,
+                loan_mb = PAUSE_LOAN >> 20,
+                "streamed memory: the title is paused with the pool full; lending past the budget"
+            );
+        }
+        false
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -666,7 +760,7 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        if t.used() == t.budget() {
+        if t.refuses(PAGE as u64) {
             add(REFUSED_BUDGET, 1);
             return None;
         }
@@ -789,7 +883,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    if t.refuses(total) {
         t.starve();
         add(REFUSED_BUDGET, 1);
         return false;
@@ -1103,5 +1197,24 @@ mod tests {
             );
             assert_eq!(resting.capacity(), capacity);
         }
+    }
+
+    #[test]
+    fn small_categories_keep_budget_and_paused_title_may_borrow_up_to_loan() {
+        use super::{PAUSE_LOAN, allows_pause_loan, scale_category_budget};
+        const MB: u64 = 1 << 20;
+        // Categories <= 32 MiB keep their title budget; larger ones scale down proportionally.
+        assert_eq!(scale_category_budget(16 * MB, 2000 * MB, 4000 * MB), 16 * MB);
+        assert_eq!(scale_category_budget(32 * MB, 2000 * MB, 4000 * MB), 32 * MB);
+        assert_eq!(scale_category_budget(100 * MB, 2000 * MB, 4000 * MB), 50 * MB);
+
+        // Pause loan lends up to PAUSE_LOAN (384 MiB) past lowered budget, never past title's own.
+        assert!(!allows_pause_loan(2100 * MB, 2000 * MB, 4000 * MB, false));
+        assert!(!allows_pause_loan(2100 * MB, 2000 * MB, 0, true));
+        assert!(allows_pause_loan(2000 * MB + PAUSE_LOAN, 2000 * MB, 4000 * MB, true));
+        assert!(!allows_pause_loan(2000 * MB + PAUSE_LOAN + 1, 2000 * MB, 4000 * MB, true));
+        // Capped at title's own budget when budget + PAUSE_LOAN > own.
+        assert!(allows_pause_loan(2200 * MB, 2000 * MB, 2200 * MB, true));
+        assert!(!allows_pause_loan(2201 * MB, 2000 * MB, 2200 * MB, true));
     }
 }

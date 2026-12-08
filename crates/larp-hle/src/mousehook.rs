@@ -295,6 +295,33 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// Whether the title is on a pause menu, the map, or a front-end screen while a local player
+/// exists in the world (used by `larp_gpu::pager` to lend past a lowered stream budget).
+fn paused_for_streaming() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only after matching the known build's prologue; the RVAs lie in its `.data`.
+    unsafe {
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        }
+    }
+    false
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
@@ -330,10 +357,16 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        BASE.store(base, Ordering::Release);
+        // The pager lends past a lowered stream budget while the title is on a menu or the map
+        // (only once a local player is in the world, not during initial loading).
+        larp_gpu::pager::set_paused_probe(paused_for_streaming);
+    }
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,
@@ -349,7 +382,6 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(
