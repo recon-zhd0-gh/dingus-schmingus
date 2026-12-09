@@ -82,6 +82,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 /// The CPU's frame work counted in phases ([`phaseclock`]).
 mod phaseclock;
 /// The deferred submit planner: one submission for as many lists as fit
