@@ -14,11 +14,8 @@ pub fn check() {
     }
 
     // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
+    let read = crate::nvprofile::startup_heap(crate::nvprofile::own_path());
+    if let Some(heap_mb) = read.and_then(|(mb, same_profile)| same_profile.then_some(mb)) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
