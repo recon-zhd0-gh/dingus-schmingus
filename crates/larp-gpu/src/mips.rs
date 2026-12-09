@@ -1737,6 +1737,13 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        // Said to the card-side shed log (the cache class gives these back
+        // first; `crate::vram_budget` keeps the bounded, deterministic log).
+        crate::vram_budget::note(
+            crate::vram_budget::Source::KeptMipDrop,
+            crate::cardmem::Class::Cache,
+            s.bytes,
+        );
         Some(s.bytes)
     }
 }
@@ -1788,6 +1795,20 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn the_emulated_ceiling_flows_through_the_conservative_branch() {
+        // The 11 GiB ceiling the `LARP_VRAM_BUDGET_MIB` override forces
+        // derives a target under 11 GiB, so the kept limit takes the
+        // conservative `target / 32` path like any small card's — not the
+        // `/ 24` one — deterministically.
+        let ceiling = 11 << 30;
+        let target = ceiling - (ceiling / 16).max(256 << 20);
+        assert!(target < 11 << 30);
+        let limit = kept_limit(Some(target), None);
+        assert_eq!(limit, 256 << 20);
+        assert_ne!(limit, (target / 24).clamp(128 << 20, 512 << 20));
     }
 
     #[test]

@@ -102,15 +102,143 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// What class of card the adapter is, by the dedicated memory it reports
+/// ([`class_from_dedicated`]): the process-VRAM ceiling the run is kept
+/// under ([`ceiling_for`]). Derived from `DXGI_ADAPTER_DESC1`'s
+/// `DedicatedVideoMemory` ([`crate::host::Host::dedicated_video_memory`]),
+/// never from the GPU's name — the 12-GB-card requirement (process VRAM
+/// <= 11 GiB) is a ceiling on the run, not a fact about the card it runs
+/// on, so the class says what the ceiling is and the override
+/// ([`vram_override`]) says to run under a smaller card's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardClass {
+    /// A 16 GiB-class card: at least 15 GiB dedicated.
+    SixteenGiB,
+    /// A 12 GiB-class card: at least 11.5 GiB dedicated.
+    TwelveGiB,
+    /// A 10 GiB-class card: below that.
+    TenGiB,
+}
+
+/// The class of a card with `dedicated_bytes` of dedicated memory. 0 (a
+/// software or unreporting adapter — the host's selection already filters
+/// the software and remote flags, but a hybrid-GPU fallback can still
+/// report none): the defined fallback is the loosest class, so the ceiling
+/// never binds tighter than the system's own budget and today's behavior
+/// is kept. Pure, for the tests.
+pub(crate) fn class_from_dedicated(dedicated_bytes: u64) -> CardClass {
+    if dedicated_bytes == 0 {
+        return CardClass::SixteenGiB;
+    }
+    if dedicated_bytes >= (15 << 30) {
+        CardClass::SixteenGiB
+    } else if dedicated_bytes >= (23 << 29) {
+        // 11.5 GiB.
+        CardClass::TwelveGiB
+    } else {
+        CardClass::TenGiB
+    }
+}
+
+/// The process-VRAM ceiling for `class`: 12 / 11 / 9 GiB. Pure, for the
+/// tests.
+pub(crate) fn ceiling_for(class: CardClass) -> u64 {
+    match class {
+        CardClass::SixteenGiB => 12 << 30,
+        CardClass::TwelveGiB => 11 << 30,
+        CardClass::TenGiB => 9 << 30,
+    }
+}
+
+/// The least the `LARP_VRAM_BUDGET_MIB` override takes, in MiB.
+const VRAM_BUDGET_MIB_LEAST: u64 = 1024;
+
+/// Parses `LARP_VRAM_BUDGET_MIB` (in the shape of
+/// `LARP_HOST_MEM_BUDGET_MIB`) to a ceiling in bytes: whole MiB — a
+/// sub-MiB fraction is floored — clamped up to [`VRAM_BUDGET_MIB_LEAST`];
+/// 0, non-numeric and past `u64` are rejected (`None`, said with a warn
+/// where it is read). Pure, for the tests.
+fn parse_vram_budget_mib(value: Option<&str>) -> Option<u64> {
+    let raw = value?.trim();
+    let mib: f64 = raw.parse().ok()?;
+    if !mib.is_finite() || mib <= 0.0 {
+        return None;
+    }
+    // Past what a MiB shift can hold is rejected before the cast (the
+    // float-to-int cast saturates, it does not fail).
+    if mib > (u64::MAX >> 20) as f64 {
+        return None;
+    }
+    let mib = mib.floor() as u64;
+    if mib == 0 {
+        return None;
+    }
+    mib.max(VRAM_BUDGET_MIB_LEAST).checked_shl(20)
+}
+
+/// The override in bytes, read once: the ceiling the run is kept under
+/// whatever the card is. `None`: unset or nonsense (warned once, ignored).
+static VRAM_BUDGET: OnceLock<Option<u64>> = OnceLock::new();
+
+fn vram_override() -> Option<u64> {
+    *VRAM_BUDGET.get_or_init(|| {
+        let raw = larp_core::bench::env_var("LARP_VRAM_BUDGET_MIB", "VICTORY_VRAM_BUDGET_MIB");
+        let Some(bytes) = parse_vram_budget_mib(raw.as_deref()) else {
+            if raw.is_some() {
+                tracing::warn!("card memory: LARP_VRAM_BUDGET_MIB is not a whole MiB count; ignored");
+            }
+            return None;
+        };
+        let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.dedicated_video_memory());
+        if dedicated != 0 && bytes > dedicated {
+            tracing::warn!(
+                "card memory: LARP_VRAM_BUDGET_MIB's {} MB is above the card's {} MB dedicated memory; allowed",
+                bytes >> 20,
+                dedicated >> 20
+            );
+        }
+        tracing::info!("card memory: budget {} MB (LARP_VRAM_BUDGET_MIB) is the ceiling the run is kept under", bytes >> 20);
+        Some(bytes)
+    })
+}
+
+/// Whether `LARP_VRAM_BUDGET_MIB` sets the ceiling the run is kept under
+/// (the benchmark's summary gates the VRAM peak on it only then, so a
+/// default run is unchanged).
+pub(crate) fn vram_budget_forced() -> bool {
+    vram_override().is_some()
+}
+
+/// The effective ceiling in bytes for this run: the override where it is
+/// set, else [`ceiling_for`] of the selected adapter's class (0 dedicated
+/// before a host is made: the loosest class, so the ceiling never binds
+/// before the card is known). Never a one-shot `QueryVideoMemoryInfo`
+/// budget sample — the system's budget moves by hundreds of MB while a
+/// title runs.
+pub(crate) fn vram_ceiling() -> u64 {
+    vram_override().unwrap_or_else(|| {
+        ceiling_for(class_from_dedicated(
+            crate::host::host_if_initialized().map_or(0, |h| h.dedicated_video_memory()),
+        ))
+    })
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the system's, or the launch's where that is lower, or
+    /// the override's where `LARP_VRAM_BUDGET_MIB` is set (then it forces
+    /// the ceiling whatever the system's and the card's are).
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// The effective ceiling the run is kept under ([`vram_ceiling`]): the
+    /// override where set, else the card class's. The ladder sheds at it
+    /// and re-arms [`REARM_MARGIN`] below it ([`CeilingHysteresis`]); with
+    /// no override the consumers of `budget` and `target` are unchanged.
+    pub(crate) ceiling: u64,
 }
 
 impl Figures {
@@ -131,9 +259,44 @@ impl Figures {
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+/// The margin below the ceiling at which the card-side shed ladder re-arms
+/// after it shed at the ceiling ([`CeilingHysteresis`]): the use must fall
+/// this far back before the ladder sheds again, so it cannot oscillate at
+/// the ceiling. The same band as the spare heaps' hysteresis
+/// ([`SPARE_HYSTERESIS_BYTES`]), whose hold and cooldown constants the
+/// governor's are extended rather than replaced.
+const REARM_MARGIN: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+
+/// The ceiling hysteresis of the card-side shed ladder: sheds once the use
+/// passes the ceiling, and re-arms only once the use is [`REARM_MARGIN`]
+/// below it — in the band between it holds, so the ladder cannot oscillate
+/// at the ceiling. Pure state (a flag), so identical figures reproduce
+/// identical shed sequences.
+#[derive(Debug, Clone, Copy)]
+struct CeilingHysteresis {
+    armed: bool,
+}
+
+impl CeilingHysteresis {
+    /// Armed to start: the first pass over the ceiling sheds at once.
+    const fn new() -> Self {
+        Self { armed: true }
+    }
+
+    /// Updates with this look's `used` against the `ceiling`; `true` where
+    /// the ladder may shed now.
+    fn update(&mut self, used: u64, ceiling: u64) -> bool {
+        if used >= ceiling || used.saturating_add(REARM_MARGIN) <= ceiling {
+            self.armed = true;
+        } else {
+            self.armed = false;
+        }
+        self.armed
+    }
+}
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -147,6 +310,7 @@ struct Look {
     heaps: u64,
     spares: usize,
     governor: DynamicGovernor,
+    armed: CeilingHysteresis,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -156,6 +320,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     heaps: 0,
     spares: SPARES_TIGHT,
     governor: DynamicGovernor::new(),
+    armed: CeilingHysteresis::new(),
 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -174,10 +339,17 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let ceiling = vram_ceiling();
+    let forced = vram_override();
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        // The override forces the ceiling whatever the system's and the
+        // card's are (warned above the dedicated segment); with none, the
+        // budget is exactly as it was, so every consumer of `budget` and
+        // `target` is bit-identical to before.
+        budget: forced.unwrap_or(if asked == 0 { system } else { system.min(asked) }),
         system,
         used,
+        ceiling,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -187,9 +359,27 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    if let Some(f) = l.figures {
+        // The peak the line and the summary report against the ceiling.
+        USED_PEAK.fetch_max(f.used, Relaxed);
+    }
     let figures = l.figures;
     let heaps = l.heaps;
-    let next_spares = spare_blocks_with_hysteresis(figures, l.spares);
+    // The ceiling hysteresis gates the spare ladder only where the
+    // override is set (the 12-GB-card emulation): the ladder sheds at the
+    // ceiling and re-arms [`REARM_MARGIN`] below it, so it cannot
+    // oscillate there. Without the override the spare band's own
+    // hysteresis runs exactly as before.
+    let armed = match (forced.is_some(), figures) {
+        (true, Some(f)) => l.armed.update(f.used, f.ceiling),
+        _ => true,
+    };
+    let next_spares = if armed {
+        spare_blocks_with_hysteresis(figures, l.spares)
+    } else {
+        l.spares
+    };
+    let spares_shed = l.spares.saturating_sub(next_spares);
     l.spares = next_spares;
     let gov_change = if dynamic_vram_enabled() && TEXTURE_DROP_PLACED.load(Relaxed) {
         l.governor.step(figures, now)
@@ -199,6 +389,13 @@ fn look() -> (Option<Figures>, u64) {
     drop(l);
     if let Some((old, new, reason)) = gov_change {
         AUTO_TEXTURE_DROP.store(u64::from(new), Relaxed);
+        // The step is said to the card-side shed log (the bytes come back
+        // as the title streams coarser, so the step itself says 0).
+        crate::vram_budget::note(
+            crate::vram_budget::Source::TextureDropStep,
+            Class::TitleDemand,
+            0,
+        );
         tracing::info!(
             old_drop = old,
             new_drop = new,
@@ -209,6 +406,16 @@ fn look() -> (Option<Figures>, u64) {
         );
     }
     crate::texheap::keep_spares(next_spares);
+    if spares_shed > 0 {
+        // The estimate: the drop in the kept count times a heap's bytes
+        // (the shim's own release count is not reported back; at most
+        // `MAX_SHED_PER_TICK` oldest empty heaps go per tick).
+        crate::vram_budget::note(
+            crate::vram_budget::Source::HeapSpareRelease,
+            Class::Cache,
+            (spares_shed as u64) * crate::texheap::block_size(),
+        );
+    }
     // The host's memory budget's ladder rides the same per-frame look
     // (`crate::host_mem_budget::tick`): throttled, idle it costs one
     // comparison; over its target it sheds on this (presenting) thread.
@@ -535,13 +742,34 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Textures refused or placed past the ceiling since the last line.
+pub(crate) const OOM_TEX: usize = 9;
+const COUNTS: usize = 10;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// The peak of the card's own memory in use since the run began (what the
+/// line and the summary report against the ceiling).
+static USED_PEAK: AtomicU64 = AtomicU64::new(0);
+/// Textures refused or placed past the ceiling since the run began
+/// (cumulative; the line counts them per interval with [`OOM_TEX`]).
+static OOM_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+}
+
+/// Counts `n` textures refused or placed past the ceiling.
+pub(crate) fn add_oom_tex(n: u64) {
+    add(OOM_TEX, n);
+    OOM_TOTAL.fetch_add(n, Relaxed);
+}
+
+/// The textures refused or placed past the ceiling since the run began
+/// (the benchmark's summary reports it as `oom_textures`).
+pub(crate) fn oom_textures() -> u64 {
+    OOM_TOTAL.load(Relaxed)
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -576,14 +804,36 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         0 => String::new(),
         n => format!("; dynamic VRAM texture drop -{n}"),
     };
+    let peak = USED_PEAK.load(Relaxed);
+    let (shed_events, shed_bytes) = crate::vram_budget::totals();
+    let ceiling_note = format!(
+        "; the ceiling {} MB: the use peaked {} MB ({}); since the last line: {} textures refused or past it; \
+         card-side sheds: {} events, {} MB reclaimed",
+        mb(f.ceiling),
+        mb(peak),
+        if peak > f.ceiling {
+            format!("{} MB over it", mb(peak - f.ceiling))
+        } else {
+            format!("{} MB under it", mb(f.ceiling - peak))
+        },
+        c[OOM_TEX],
+        shed_events,
+        mb(shed_bytes),
+    );
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}{ceiling_note}",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if vram_budget_forced() {
+            " (LARP_VRAM_BUDGET_MIB)"
+        } else if f.budget < f.system {
+            " (--card-budget)"
+        } else {
+            ""
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -609,7 +859,133 @@ mod tests {
     const MB: u64 = 1 << 20;
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used })
+        Some(Figures {
+            budget,
+            system: budget,
+            used,
+            ceiling: budget,
+        })
+    }
+
+    #[test]
+    fn card_class_and_ceiling_follow_the_dedicated_segment() {
+        use super::{CardClass, ceiling_for, class_from_dedicated};
+        // The thresholds, and just below and above each.
+        assert_eq!(class_from_dedicated(16 * GB), CardClass::SixteenGiB);
+        assert_eq!(class_from_dedicated(15 * GB), CardClass::SixteenGiB);
+        assert_eq!(class_from_dedicated(15 * GB - 1), CardClass::TwelveGiB);
+        assert_eq!(class_from_dedicated(12 * GB), CardClass::TwelveGiB);
+        assert_eq!(class_from_dedicated(23 * (GB / 2)), CardClass::TwelveGiB); // 11.5 GiB.
+        assert_eq!(class_from_dedicated(23 * (GB / 2) - 1), CardClass::TenGiB);
+        assert_eq!(class_from_dedicated(10 * GB), CardClass::TenGiB);
+        // 0 (unreported: a software or hybrid-GPU fallback): the defined
+        // fallback keeps today's behavior — the loosest class, so the
+        // ceiling never binds tighter than the system's own budget.
+        assert_eq!(class_from_dedicated(0), CardClass::SixteenGiB);
+        // The ceilings are exactly 12 / 11 / 9 GiB.
+        assert_eq!(ceiling_for(CardClass::SixteenGiB), 12 * GB);
+        assert_eq!(ceiling_for(CardClass::TwelveGiB), 11 * GB);
+        assert_eq!(ceiling_for(CardClass::TenGiB), 9 * GB);
+    }
+
+    #[test]
+    fn the_vram_override_is_whole_mib_clamped_and_nonsense_is_rejected() {
+        use super::parse_vram_budget_mib;
+        // The 12-GB-card scenario: 11264 MiB is taken as it stands.
+        assert_eq!(parse_vram_budget_mib(Some("11264")), Some(11264 * MB));
+        assert_eq!(parse_vram_budget_mib(Some(" 11264 ")), Some(11264 * MB));
+        // Below 1 GiB is clamped up to it.
+        assert_eq!(parse_vram_budget_mib(Some("512")), Some(1024 * MB));
+        // A sub-MiB fraction is floored to whole MiB.
+        assert_eq!(parse_vram_budget_mib(Some("2048.9")), Some(2048 * MB));
+        // Nonsense: unset, 0, fractions that floor to 0, non-numeric,
+        // and past `u64` (the shift would overflow) are rejected.
+        assert_eq!(parse_vram_budget_mib(None), None);
+        assert_eq!(parse_vram_budget_mib(Some("")), None);
+        assert_eq!(parse_vram_budget_mib(Some("0")), None);
+        assert_eq!(parse_vram_budget_mib(Some("0.5")), None);
+        assert_eq!(parse_vram_budget_mib(Some("lots")), None);
+        assert_eq!(parse_vram_budget_mib(Some("-11264")), None);
+        assert_eq!(parse_vram_budget_mib(Some("18446744073709551615")), None);
+    }
+
+    #[test]
+    fn the_ceiling_ladder_sheds_at_the_ceiling_and_rearms_a_margin_below() {
+        use super::{REARM_MARGIN, CeilingHysteresis};
+        let ceiling = 11 * GB;
+        let mut armed = CeilingHysteresis::new();
+        // At and over the ceiling: it sheds.
+        assert!(armed.update(ceiling, ceiling));
+        assert!(armed.update(ceiling + 1, ceiling));
+        // A hair below the ceiling: it holds — the shed that brought the
+        // use here must not re-shed at once (no oscillation).
+        assert!(!armed.update(ceiling - 1, ceiling));
+        assert!(!armed.update(ceiling - REARM_MARGIN + 1, ceiling));
+        // At the re-arm point (ceiling - the margin) and below: re-armed,
+        // without oscillation.
+        assert!(armed.update(ceiling - REARM_MARGIN, ceiling));
+        assert!(armed.update(ceiling - REARM_MARGIN - 1024 * MB, ceiling));
+        // Over the ceiling again: it sheds at once.
+        assert!(armed.update(ceiling + 1, ceiling));
+    }
+
+    #[test]
+    fn the_ladder_sheds_ahead_of_a_source_that_fails_at_the_ceiling() {
+        // A stub figure source climbing to the emulated 11 GiB ceiling:
+        // the armed ladder gives its heaps back at the target the ceiling
+        // derives — ahead of the ceiling — and once the use is back in the
+        // band below, the ladder holds; a texture refused AT the ceiling
+        // (an OOM) never has to be observed. Two identical runs of the
+        // figures reproduce identical ladder decisions.
+        use super::{REARM_MARGIN, CeilingHysteresis};
+        let ceiling = 11 * GB;
+        let f = |used: u64| {
+            Some(Figures {
+                budget: ceiling,
+                system: ceiling,
+                used,
+                ceiling,
+            })
+        };
+        let target = f(0).unwrap().target();
+        let run = |used: &[u64]| {
+            let mut armed = CeilingHysteresis::new();
+            let mut spares = SPARES_ROOM;
+            let mut shed_ahead = false;
+            let mut oom = 0u64;
+            for &u in used {
+                let shed = armed.update(u, ceiling);
+                spares = if shed {
+                    spare_blocks_with_hysteresis(f(u), spares)
+                } else {
+                    spares
+                };
+                if u > target && spares < SPARES_ROOM {
+                    shed_ahead = true;
+                }
+                // A texture at the ceiling counts as refused only where the
+                // ladder never gave a heap back ahead of it.
+                if u >= ceiling && spares == SPARES_ROOM {
+                    oom += 1;
+                }
+            }
+            (spares, oom, shed_ahead)
+        };
+        let seq = [
+            target + MB,
+            ceiling - 300 * MB,
+            ceiling,
+            ceiling - MB,
+            ceiling - REARM_MARGIN - MB,
+        ];
+        let (spares, oom, shed_ahead) = run(&seq);
+        assert!(
+            shed_ahead,
+            "the ladder gave heaps back past the target, ahead of the ceiling"
+        );
+        assert_eq!(spares, SPARES_TIGHT, "the ladder gave its heaps back ahead of the ceiling");
+        assert_eq!(oom, 0, "the ladder shed before the ceiling was ever reached");
+        assert_eq!((spares, oom, shed_ahead), run(&seq), "identical figures: identical decisions");
     }
 
     #[test]

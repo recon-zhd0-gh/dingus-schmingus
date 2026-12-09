@@ -33,6 +33,10 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod host_mem_budget;
+/// The card's memory shed log: what the layer gave back on the card's
+/// side, in a bounded, deterministic event sequence (`crate::cardmem`'s
+/// ceiling and classes; `crate::host_mem_budget`'s shape).
+mod vram_budget;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;

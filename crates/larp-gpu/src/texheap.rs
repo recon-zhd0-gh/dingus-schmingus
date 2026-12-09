@@ -237,6 +237,10 @@ pub(crate) fn texture(
                 "placed textures: a host texture could not be placed in a heap: none is made (said once)"
             );
         });
+        // Counted for the benchmark's `oom_textures` gate: a texture
+        // refused here at the emulated ceiling is what the shed ladder
+        // must have prevented ahead of the ceiling (`crate::cardmem`).
+        crate::cardmem::add_oom_tex(1);
         return None;
     }
     match how & 3 {
