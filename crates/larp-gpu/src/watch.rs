@@ -763,6 +763,7 @@ fn query_write_watch_locked(
         // SAFETY: `found` holds at least `count` entries.
         let failed = crate::vmcalls::timed(
             || unsafe {
+                crate::record_stats::watch();
                 GetWriteWatch(
                     WRITE_WATCH_FLAG_RESET,
                     (first * PAGE) as *const _,
