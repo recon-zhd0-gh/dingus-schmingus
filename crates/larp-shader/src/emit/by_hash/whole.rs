@@ -76,6 +76,27 @@
     // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // CS_ShadowRenderTiledMiscCB (8 x 16 threads: checkerboarded local-light shadows) and
+    // the see-through caster variants (CascadesAlpha, MiscAlpha, MiscHairAlpha): in lane-pair
+    // form on 32-lane NVIDIA hosts, each thread carries two console lanes so the 64-lane
+    // wave-wide decisions run without cross-wave exchange, removing 16 x 16-pixel staircase
+    // shadow blocks on RTX 40/50-series GPUs.
+    (0x804b342cb4b9d1e9, Rule::LanePairs), // CS_ShadowRenderTiledMiscCB
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    // Remaining tiled shadow variants (+ fallback for CS_ShadowRenderTiledCascades when its
+    // HLSL replacement is skipped): same 16 x 16 / 8 x 16 tiled shadow family as above.
+    // Packing two console lanes per 32-lane host thread eliminates ~775 wave-exchange barriers
+    // per dispatch on NVIDIA while preserving exact 64-lane wave semantics.
+    (0x191ecaed66eea3b1, Rule::LanePairs), // CS_ShadowRenderTiledCascades (fallback path)
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
