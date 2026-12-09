@@ -47,8 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 20] = [
+/// runtime knobs, logging, stall and crash diagnostics, and this switch
+/// itself.
+const RUNTIME_ONLY: [&str; 24] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,6 +70,10 @@ const RUNTIME_ONLY: [&str; 20] = [
     "LARP_DIRTY_4K",
     "LARP_LIGHT_REFRESH",
     "LARP_EPOCH_SHIFT",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_CAPTURE_"];
@@ -607,13 +612,39 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
             "LARP_SCREENSHOT_DIR", "LARP_WARM_MANIFEST", "LARP_DYNAMIC_VRAM", "LARP_DSP_CONVOLVE",
-            "LARP_DIRTY_4K", "LARP_LIGHT_REFRESH", "LARP_EPOCH_SHIFT",
+            "LARP_DIRTY_4K", "LARP_LIGHT_REFRESH", "LARP_EPOCH_SHIFT", "LARP_STALL_S", "LARP_STACKS",
+            "LARP_STACKS_AT_KILL", "LARP_TITLE_WATCHDOG",
             "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_CAPTUREX"[..], b"LARP_PRELOADX", b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    /// The stall, stack-dump and watchdog switches only change what a run
+    /// reports or whether the title's watchdog may end it, so turning one on
+    /// for a diagnostic run keeps the normal run's manifest, and the other
+    /// way round. A description input still changes the identity.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_STALL_S", "20"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "10,60"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
