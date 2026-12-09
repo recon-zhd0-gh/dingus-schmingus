@@ -240,7 +240,35 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             gb(commit_avg),
             if over.is_ok() { "pass" } else { "fail" },
         ));
-        over.is_err()
+        // The card's VRAM figures and gate, additively: the fields above
+        // keep their order and names, so a default run's parsing is
+        // unchanged. The ceiling is `crate::cardmem`'s effective one (the
+        // `LARP_VRAM_BUDGET_MIB` override where set, else the card class's
+        // — never a one-shot budget sample; `crate::host::video_memory` is
+        // the moving figure). The VRAM gate fails the run only where the
+        // override is set, so a default run's exit is unchanged.
+        let ceiling = crate::cardmem::vram_ceiling();
+        let vram_over = larp_core::bench::gate(r.vram_peak, ceiling);
+        text.push_str(&format!(
+            "vram_ceiling_mib={}\nvram_peak_mib={}\nvram_headroom_mib={}\nvram_gate={}\noom_textures={}\n",
+            ceiling >> 20,
+            r.vram_peak >> 20,
+            ceiling.saturating_sub(r.vram_peak) >> 20,
+            if vram_over.is_ok() { "pass" } else { "fail" },
+            crate::cardmem::oom_textures(),
+        ));
+        // The card-side shed log beside `frametimes.csv` (only written
+        // where a shed happened; the lines are deterministic).
+        let shed_csv = crate::vram_budget::csv();
+        if !shed_csv.is_empty() {
+            let mut out =
+                String::from("seq,source,resource_class,bytes,cumulative,ceiling,headroom\n");
+            out.push_str(&shed_csv);
+            if let Err(e) = std::fs::write(folder.join("shed_events.csv"), out) {
+                tracing::warn!(error = %e, "benchmark: shed_events.csv not written");
+            }
+        }
+        over.is_err() || (crate::cardmem::vram_budget_forced() && vram_over.is_err())
     });
     if let Err(e) = std::fs::write(folder.join("bench_stats.txt"), text) {
         tracing::warn!(error = %e, "benchmark: figures not written");

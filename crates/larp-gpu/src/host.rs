@@ -16394,6 +16394,26 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// The selected adapter's dedicated video memory (`DXGI_ADAPTER_DESC1`'s
+    /// `DedicatedVideoMemory`), in bytes, 0 where the system names none.
+    /// Asked once (the class of the card, [`crate::cardmem`], is derived
+    /// from it, never from the GPU's name); the adapter is already filtered
+    /// against the software and remote flags at selection, so a WARP or
+    /// hybrid-GPU fallback reads 0 and the class derivation has its
+    /// defined fallback.
+    pub(crate) fn dedicated_video_memory(&self) -> u64 {
+        static DEDICATED: OnceLock<u64> = OnceLock::new();
+        *DEDICATED.get_or_init(|| {
+            self.adapter
+                .as_ref()
+                .and_then(|a| {
+                    // SAFETY: plain DXGI descriptor query on a live adapter.
+                    unsafe { a.GetDesc1() }.ok()
+                })
+                .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        })
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
