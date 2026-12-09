@@ -2083,6 +2083,7 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+        let _phase = crate::phaseclock::enter(crate::phaseclock::Phase::ResourceStateTransition);
         let [mips, slices, planes] = self.shape;
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if sub[1] == 0 && sub[0] == u32::MAX {

@@ -4723,6 +4723,33 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 
+/// Submissions made — one `ExecuteCommandLists` + one fence `Signal` pair,
+/// however many lists it carries ([`crate::submitplan`]): the benchmark's
+/// `submit_count_per_s` ([`submit_count`]).
+static SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The submissions made since the start ([`SUBMITS`]).
+pub(crate) fn submit_count() -> u64 {
+    SUBMITS.load(Ordering::Relaxed)
+}
+
+/// Closed command lists held for one deferred submission
+/// ([`crate::submitplan`], [`Host::send_batched`]): under the submission
+/// lock, taken and sent as one `ExecuteCommandLists` + one `Signal` when
+/// the batch is full ([`crate::submitplan::MAX_LISTS`]), aged
+/// ([`crate::submitplan::MAX_BATCH_AGE`]), or the sending call ends — a
+/// batch never outlives the call that filled it, so every fence value
+/// reserved for a held list is signalled by then and no flight can wait
+/// on a value the card has not been told about. The waits between calls
+/// are covered by [`Host::flush_pending`] as well.
+static PENDING: Mutex<crate::submitplan::Planner<Option<ID3D12CommandList>>> =
+    Mutex::new(crate::submitplan::Planner::new());
+
+/// The fence value reserved for the last list held in [`PENDING`]: what
+/// its submission's `Signal` sends when the batch goes. Reserved under
+/// the submission lock, like every fence value ([`Host::signal`]).
+static PENDING_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The relay's last fetch of card copies' pieces on the graphics queue
 /// ([`Host::relay_card_back`]): its fence, the value signalled behind it,
 /// and the value the compute queue was last told to wait for
@@ -9899,12 +9926,118 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+        // A deferred submission goes to the card before this signal: the
+        // fence values stay monotonic, and no flight lands on a value
+        // whose lists have not run (`crate::submitplan`).
+        self.flush_pending();
         submitted[queue] += 1;
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
+    }
+
+    /// Sends the lists held for a deferred submission ([`PENDING`],
+    /// [`Host::send_batched`]) as one submission: one `ExecuteCommandLists`
+    /// of them all and one `Signal` of the value reserved for the last
+    /// ([`PENDING_FENCE`]). Nothing is sent when nothing is held.
+    fn flush_pending(&self) {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        let taken = pending.take();
+        let value = PENDING_FENCE.load(Ordering::Relaxed);
+        drop(pending);
+        self.flush_lists(&taken, value, crate::queues::GRAPHICS);
+    }
+
+    /// One deferred batch's submission: its lists in one
+    /// `ExecuteCommandLists`, the fence signalled to the value reserved
+    /// for them ([`Host::flush_pending`], [`Host::send_batched`]).
+    fn flush_lists(&self, lists: &[Option<ID3D12CommandList>], value: u64, queue: usize) {
+        if lists.is_empty() {
+            return;
+        }
+        SUBMITS.fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::sending(self, queue);
+        // SAFETY: closed lists and our queue.
+        unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+        // SAFETY: our queue and its fence; `value` is the reservation made
+        // for these lists under the submission lock.
+        if let Err(e) = unsafe { self.queues[queue].Signal(&self.fences[queue], value) } {
+            fail(format_args!("a deferred submission's fence could not be signalled ({e})"));
+        }
+        self.signalled[queue].store(value, Ordering::Release);
+    }
+
+    /// [`Host::send_groups`] with the deferred submit planner
+    /// ([`crate::submitplan`], `LARP_OPT_SUBMIT_BATCH`): the lists are
+    /// held and a fence value reserved for each (the submission lock's,
+    /// as every signal's is), and one `ExecuteCommandLists` + one `Signal`
+    /// goes when the batch is full ([`crate::submitplan::MAX_LISTS`]) and
+    /// for whatever is left when the call ends: a batch never outlives
+    /// the call that filled it, so every mark and the flight's fence
+    /// value is signalled by the time this returns, and no wait — the
+    /// relay's landing, a settle, the title's own fence wait — can block
+    /// on a value the card has not been told about. The marks are the
+    /// reserved values: a group's mark is a value the batch's signal
+    /// reaches (the batch's signal is behind its last list), so what a
+    /// mark names has run by then, as [`Host::send_groups`]'s marks are.
+    fn send_batched(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+    ) -> (Vec<u64>, u64) {
+        let now = std::time::Instant::now();
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut marks = Vec::with_capacity(ends.len() + 1);
+        let mut marked = 0usize;
+        let mut last = PENDING_FENCE.load(Ordering::Relaxed);
+        for (i, list) in lists.iter().enumerate() {
+            // A held batch that the next list does not fit (or that has
+            // aged) goes as its own submission now: the hard caps hold.
+            if !pending.is_empty() && !pending.can_merge(1, now) {
+                let taken = pending.take();
+                let value = PENDING_FENCE.load(Ordering::Relaxed);
+                self.flush_lists(&taken, value, queue);
+            }
+            submitted[queue] += 1;
+            let value = submitted[queue];
+            last = value;
+            let full = pending.push(list.clone(), now);
+            PENDING_FENCE.store(value, Ordering::Relaxed);
+            while marked < ends.len() && ends[marked] <= i + 1 {
+                marks.push(value);
+                marked += 1;
+            }
+            if full {
+                // The batch is at the hard cap: one submission of it now.
+                let taken = pending.take();
+                self.flush_lists(&taken, value, queue);
+            }
+        }
+        // The call's remainder goes before it returns: a flight is
+        // registered with the value behind these lists the moment this
+        // returns, and a wait that blocks on it (the relay landing the
+        // flight, a settle, the title's fence wait) must then find the
+        // value already signalled. A batch held past the call left its
+        // flight waiting on a value nothing would signal until the next
+        // submission — which the stalled frame never made (the 20 s
+        // stall and the crash after it).
+        if !pending.is_empty() {
+            let taken = pending.take();
+            let value = PENDING_FENCE.load(Ordering::Relaxed);
+            self.flush_lists(&taken, value, queue);
+        }
+        while marked < ends.len() {
+            marks.push(last);
+            marked += 1;
+        }
+        (marks, last)
     }
 
     /// Sends a submission's `lists` to host queue `queue` and signals its
@@ -9920,6 +10053,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            SUBMITS.fetch_add(1, Ordering::Relaxed);
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -9952,6 +10086,14 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        // Deferred submit batching (`crate::submitplan`,
+        // `LARP_OPT_SUBMIT_BATCH`): the graphics queue's groups go as one
+        // submission while they fit the hard caps; every other queue, and
+        // the toggle off, sends them as [`Host::send_groups`] always did.
+        if crate::perf_flags::opt_submit_batch() && queue == crate::queues::GRAPHICS {
+            let (marks, last) = self.send_batched(submitted, queue, lists, ends);
+            return Ok((marks, last));
+        }
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
@@ -10445,6 +10587,13 @@ impl Host {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
+        // A deferred submission (`crate::submitplan`) goes to the card
+        // before any wait: a submission that is waited for, or blocked on
+        // a flight's copy-back, settles here, and the batch's fence values
+        // must be signalled by then.
+        if !late || late_blocked(runs).is_some() {
+            self.flush_pending();
+        }
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -10923,6 +11072,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                            let _phase = crate::phaseclock::enter(crate::phaseclock::Phase::PresentWait);
                             WaitForSingleObject(self.event, INFINITE);
                         }
                         stood(started);
@@ -14280,6 +14430,11 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
+        // The benchmark's `gpu_util_avg` accumulates the per-second busy
+        // figure (`crate::bench`), and the frame line carries the CPU's
+        // per-phase sums (`crate::phaseclock`).
+        crate::bench::gpu_busy_sample(busy);
+        crate::phaseclock::line();
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
@@ -15844,6 +15999,10 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
+        // A deferred submission (`crate::submitplan`) goes to the card at
+        // the frame's end: the presented frame is behind everything the
+        // title submitted for it, and no batch outlives a frame.
+        self.flush_pending();
         let screenshot = crate::capture::take_screenshot_request();
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || screenshot;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
@@ -16007,6 +16166,7 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                let _phase = crate::phaseclock::enter(crate::phaseclock::Phase::PresentWait);
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);

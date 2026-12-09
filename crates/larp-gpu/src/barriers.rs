@@ -409,6 +409,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
+    let _phase = crate::phaseclock::enter(crate::phaseclock::Phase::BarrierDedup);
     if barriers.is_empty() {
         return;
     }
@@ -791,6 +792,7 @@ impl Read {
     /// passing `self.kept` to `ID3D12GraphicsCommandList7::Barrier`. Never
     /// widens or merges distinct non-subsumed barriers.
     fn dedup_kept(&mut self) {
+        let _phase = crate::phaseclock::enter(crate::phaseclock::Phase::BarrierDedup);
         if self.kept.len() <= 1 {
             return;
         }
