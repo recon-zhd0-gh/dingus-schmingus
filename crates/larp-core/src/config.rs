@@ -24,7 +24,6 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -84,6 +83,12 @@ fn unquoted(value: &str) -> &str {
 fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
+}
+
+/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
+/// `None` when unset, or empty once its spaces and quotes are gone.
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| env_path_value(&v))
 }
 
 /// Returns `dir` as an absolute path, creating it, after checking that it is
@@ -186,6 +191,13 @@ mod tests {
             Some(PathBuf::from(r"D:\my pso"))
         );
         assert_eq!(env_path_value(OsStr::new("\"\"")), None);
+    }
+
+    /// `env_path` reads a variable the way `Config::load` reads it: unset is
+    /// `None`; a set value gets the trimming and unquoting of `env_path_value`.
+    #[test]
+    fn env_path_reads_an_unset_variable_as_none() {
+        assert!(env_path("LARP_CORE_CONFIG_NEVER_SET").is_none());
     }
 
     /// A folder of this test's own under the system's temporary folder.

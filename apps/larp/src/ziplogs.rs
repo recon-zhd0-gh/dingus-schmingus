@@ -135,6 +135,32 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+/// The controls file larp reads, the first of its places that is a file,
+/// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
+/// (`explicit`, trimmed), `<root>\controls.ini`,
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
+/// folder's (`cwd`), then the folder of the title's `settings.ini`
+/// (`settings_dir`: `<data>\7952987A` of the data folder larp uses).
+fn controls_file(
+    explicit: Option<&str>,
+    root: &Path,
+    bin_dir: &Path,
+    cwd: Option<&Path>,
+    settings_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    explicit
+        .into_iter()
+        .chain([
+            root.join("controls.ini"),
+            root.join("data").join("7952987A").join("controls.ini"),
+            bin_dir.join("controls.ini"),
+        ])
+        .chain(cwd.map(|d| d.join("controls.ini")))
+        .chain(settings_dir.map(|d| d.join("controls.ini")))
+        .find(|p| p.is_file())
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -158,16 +184,29 @@ pub fn run() -> Result<()> {
     }
 
     // 2. options.ini & controls.ini
-    for name in ["options.ini", "controls.ini"] {
-        let p = root.join(name);
-        if p.is_file() {
-            add_file(name.to_owned(), &p);
-        }
+    let options = root.join("options.ini");
+    if options.is_file() {
+        add_file("options.ini".to_owned(), &options);
+    }
+    // The data folder larp uses, read as larp reads it (spaces and quotes
+    // trimmed, empty as unset), and the controls file from its places, the
+    // settings.ini folder's last.
+    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
+    let cwd = std::env::current_dir().ok();
+    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
+    if let Some(controls) = controls_file(
+        explicit.as_deref(),
+        &root,
+        &bin_dir,
+        cwd.as_deref(),
+        settings_dir.as_deref(),
+    ) {
+        add_file("controls.ini".to_owned(), &controls);
     }
 
     // 3. data\*\crashes.log & settings.ini
-    let data_dir = std::env::var_os("LARP_DATA_DIR")
-        .map(PathBuf::from)
+    let data_dir = larp_core::config::env_path("LARP_DATA_DIR")
         .unwrap_or_else(|| root.join("data"));
     if let Ok(rd) = fs::read_dir(&data_dir) {
         for ent in rd.flatten() {
@@ -261,5 +300,79 @@ mod encoding_tests {
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
         );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::controls_file;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-ziplogs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        dir
+    }
+
+    /// The controls file larp loads, in larp's order: `LARP_CONTROLS_INI`,
+    /// beside the folder of `bin`, the title's data folder there, then `bin`.
+    #[test]
+    fn the_controls_file_is_the_one_larp_reads() {
+        let root = scratch("controls");
+        let bin = root.join("bin");
+        let title = root.join("data").join("7952987A");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&title).unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None, None), None);
+        // The working folder comes last, as in the game's loader.
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("controls.ini"), "w").unwrap();
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd), None),
+            Some(cwd.join("controls.ini"))
+        );
+        std::fs::write(bin.join("controls.ini"), "a").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(bin.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd), None),
+            Some(bin.join("controls.ini"))
+        );
+        std::fs::write(title.join("controls.ini"), "b").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(title.join("controls.ini")));
+        std::fs::write(root.join("controls.ini"), "c").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(root.join("controls.ini")));
+        let elsewhere = root.join("mine.ini");
+        std::fs::write(&elsewhere, "d").unwrap();
+        let given = format!(" {} ", elsewhere.display());
+        assert_eq!(controls_file(Some(&given), &root, &bin, None, None), Some(elsewhere.clone()));
+        // A path given that is not there: larp goes on to its own places.
+        let missing = root.join("missing.ini").display().to_string();
+        assert_eq!(
+            controls_file(Some(&missing), &root, &bin, None, None),
+            Some(root.join("controls.ini"))
+        );
+        // The folder of the title's settings.ini comes after them all, as in the
+        // game's loader: a file there is the one taken when no other place has one.
+        let data = root.join("user-data").join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("controls.ini"), "e").unwrap();
+        assert_eq!(
+            controls_file(None, &root, &bin, None, Some(&data)),
+            Some(root.join("controls.ini"))
+        );
+        for p in [root.join("controls.ini"), title.join("controls.ini"), bin.join("controls.ini")] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert_eq!(
+            controls_file(None, &root, &bin, None, Some(&data)),
+            Some(data.join("controls.ini"))
+        );
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd), Some(&data)),
+            Some(cwd.join("controls.ini"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
