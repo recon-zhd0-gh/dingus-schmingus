@@ -48,6 +48,12 @@ pub(crate) fn opt_list_reuse() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_submit_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SUBMIT_BATCH", "deferred submit batching & barrier-span coalescing")
+}
+
+#[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(

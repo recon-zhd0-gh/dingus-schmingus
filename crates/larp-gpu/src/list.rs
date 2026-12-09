@@ -914,6 +914,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    let _phase = crate::phaseclock::enter(crate::phaseclock::Phase::CommandListBuild);
     if let Some(host) = host_list(this) {
         host.close();
     }

@@ -31,6 +31,16 @@ struct Run {
     ram_commit_peak: u64,
     ram_commit_sum: u64,
     ram_commit_samples: u64,
+    /// The per-second GPU-busy figures (`crate::host`'s card line) for the
+    /// summary's `gpu_util_avg`: their sum and their count.
+    busy_sum: f64,
+    busy_samples: u64,
+    /// The per-frame CPU time from the phase clock (`crate::phaseclock`),
+    /// for `cpu_frame_ms_p50`/`cpu_frame_ms_p99`.
+    cpu: Recorder,
+    /// The per-frame phase snapshots (`crate::phaseclock`) for
+    /// `phase_histogram.csv`, next to `frametimes.csv`.
+    hist: Vec<[u64; crate::phaseclock::PHASE_COUNT]>,
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -49,17 +59,40 @@ pub(crate) fn due() -> bool {
     with(|r| r.started.is_some_and(|s| s.elapsed() >= time))
 }
 
+/// Samples of the per-second GPU-busy figure (`crate::host`'s card line,
+/// per cent of the second the card had our work queued) for the summary's
+/// `gpu_util_avg`; only a running benchmark collects them.
+pub(crate) fn gpu_busy_sample(busy: f64) {
+    if !bench::running() || !busy.is_finite() {
+        return;
+    }
+    with(|r| {
+        r.busy_sum += busy;
+        r.busy_samples += 1;
+    });
+}
+
 /// Called after each presented frame; `memory` returns `(vram_bytes, ram_bytes)`
 /// and is polled at most once per second.
 pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
     if !bench::running() {
         return;
     }
+    let snap = crate::phaseclock::frame_snapshot();
     let now = Instant::now();
     with(|r| {
         r.started.get_or_insert(now);
         if let Some(last) = r.last.replace(now) {
             r.frames.add(now.duration_since(last).as_secs_f64());
+        }
+        // The frame's CPU time by phase (`crate::phaseclock`): its total
+        // feeds `cpu_frame_ms_p50/p99`, its row the phase histogram.
+        let total: u64 = snap.iter().sum();
+        if total > 0 {
+            r.cpu.add(total as f64 / 1e9);
+        }
+        if r.hist.len() < 4_000_000 {
+            r.hist.push(snap);
         }
         if r.sampled
             .is_none_or(|s| now.duration_since(s) >= Duration::from_secs(1))
@@ -211,6 +244,53 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             }
             if let Err(e) = std::fs::write(folder.join("frametimes.csv"), csv) {
                 tracing::warn!(error = %e, "benchmark: frametimes.csv not written");
+            }
+        }
+        // The CPU feed's figures: the card's busy average (the per-second
+        // sampler's samples), the per-frame CPU time's percentiles (the
+        // phase clock's per-frame totals, [`larp_core::bench::Recorder`]'s
+        // math), and the submission rate the deferred planner
+        // (`crate::submitplan`) amortises.
+        if r.busy_samples > 0 {
+            text.push_str(&format!(
+                "gpu_util_avg={:.1}\n",
+                r.busy_sum / r.busy_samples as f64
+            ));
+        }
+        if let Some(s) = r.cpu.summary() {
+            text.push_str(&format!(
+                "cpu_frame_ms_p50={:.2}\ncpu_frame_ms_p99={:.2}\n",
+                s.median_ms, s.p99_ms
+            ));
+        }
+        if let Some(started) = r.started {
+            let secs = started.elapsed().as_secs_f64();
+            if secs > 0.0 {
+                text.push_str(&format!(
+                    "submit_count_per_s={:.1}\n",
+                    crate::host::submit_count() as f64 / secs
+                ));
+            }
+        }
+        if !r.hist.is_empty() {
+            let mut csv = String::with_capacity(r.hist.len() * 80 + 96);
+            csv.push_str("frame");
+            for name in crate::phaseclock::PHASE_NAMES {
+                csv.push(',');
+                csv.push_str(name);
+                csv.push_str("_ns");
+            }
+            csv.push_str(",total_ns\n");
+            for (idx, snap) in r.hist.iter().enumerate() {
+                csv.push_str(&format!("{},", idx + 1));
+                for ns in snap {
+                    csv.push_str(&format!("{ns},"));
+                }
+                let total: u64 = snap.iter().sum();
+                csv.push_str(&format!("{total}\n"));
+            }
+            if let Err(e) = std::fs::write(folder.join("phase_histogram.csv"), csv) {
+                tracing::warn!(error = %e, "benchmark: phase_histogram.csv not written");
             }
         }
         let gb = |b: u64| b as f64 / f64::from(1u32 << 30);

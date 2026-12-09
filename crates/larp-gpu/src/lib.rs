@@ -78,6 +78,11 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+/// The CPU's frame work counted in phases ([`phaseclock`]).
+mod phaseclock;
+/// The deferred submit planner: one submission for as many lists as fit
+/// ([`submitplan`]).
+mod submitplan;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
