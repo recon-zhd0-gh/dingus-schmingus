@@ -305,6 +305,32 @@ fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl It
     map.range(..end).rev().take_while(move |(_, o)| o.start + o.len > at).map(|(_, o)| o)
 }
 
+thread_local! {
+    /// Reused keys gathered by [`collect_meeting_starts`]: the whole
+    /// collect-then-remove runs under one write guard on [`OBJECTS`], so
+    /// no reentrancy can meet a taken scratch.
+    static MEETING_SCRATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Gathers into `scratch` (cleared first) the starts of `map`'s objects
+/// sharing a byte with `[at, end)`, descending, leaving out the object
+/// `except` if given. `scratch`'s capacity is kept across calls, so the
+/// hot paths of the registry avoid one heap allocation per op.
+fn collect_meeting_starts(
+    map: &BTreeMap<usize, Arc<Object>>,
+    at: usize,
+    end: usize,
+    except: Option<&Arc<Object>>,
+    scratch: &mut Vec<usize>,
+) {
+    scratch.clear();
+    scratch.extend(
+        meeting(map, at, end)
+            .filter(|o| except.is_none_or(|e| !Arc::ptr_eq(o, e)))
+            .map(|o| o.start),
+    );
+}
+
 /// The class's rule for a creation that allocated `[start, start + len)`
 /// with these bind flags and mem_flags: the heap it lies in, or why it is
 /// left out.
@@ -336,11 +362,10 @@ pub(crate) fn left_out(why: Out) {
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale: Vec<Arc<Object>> = {
         let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+        let mut over = MEETING_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        collect_meeting_starts(&map, object.start, object.start + object.len, Some(object), &mut over);
+        let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| map.remove(&s)).collect();
+        MEETING_SCRATCH.with(|s| *s.borrow_mut() = over);
         map.insert(object.start, object.clone());
         ANY.store(true, Relaxed);
         stale
@@ -365,8 +390,10 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
         return Vec::new();
     }
     let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+    let mut over = MEETING_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    collect_meeting_starts(&map, start, start + len, None, &mut over);
+    let stale: Vec<Arc<Object>> = over.drain(..).filter_map(|s| map.remove(&s)).collect();
+    MEETING_SCRATCH.with(|s| *s.borrow_mut() = over);
     add(STALE, stale.len() as u64);
     stale
 }
@@ -1094,4 +1121,63 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Heap, Object, collect_meeting_starts};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn map_with(objects: &[Arc<Object>]) -> BTreeMap<usize, Arc<Object>> {
+        objects.iter().map(|o| (o.start, o.clone())).collect()
+    }
+
+    fn obj(start: usize, len: usize) -> Arc<Object> {
+        Object::new(start, len, 0, 0, Heap::WcHeap, false, false)
+    }
+
+    #[test]
+    fn collect_meeting_starts_matches_the_inline_collect() {
+        let a = obj(0x1000, 0x1000);
+        let b = obj(0x1800, 0x1000);
+        let c = obj(0x3000, 0x1000);
+        let map = map_with(&[a.clone(), b.clone(), c.clone()]);
+        let mut scratch = Vec::new();
+        collect_meeting_starts(&map, 0x1400, 0x2400, None, &mut scratch);
+        assert_eq!(scratch, vec![0x1800, 0x1000]);
+        // The excluded object (the one being replaced) is left out, like
+        // the old `filter(|o| !Arc::ptr_eq(o, object))`.
+        collect_meeting_starts(&map, 0x1400, 0x2400, Some(&b), &mut scratch);
+        assert_eq!(scratch, vec![0x1000]);
+        // Same result as the old inline collect for a plain range ask.
+        let old: Vec<usize> = super::meeting(&map, 0x1400, 0x2400).map(|o| o.start).collect();
+        collect_meeting_starts(&map, 0x1400, 0x2400, None, &mut scratch);
+        assert_eq!(scratch, old);
+    }
+
+    #[test]
+    fn collect_meeting_starts_handles_the_empty_meeting() {
+        let map = map_with(&[obj(0x1000, 0x1000)]);
+        let mut scratch = Vec::new();
+        collect_meeting_starts(&map, 0x5000, 0x6000, None, &mut scratch);
+        assert!(scratch.is_empty());
+        // A non-empty result is fully replaced, never appended to.
+        collect_meeting_starts(&map, 0x0, 0x2000, None, &mut scratch);
+        assert_eq!(scratch, vec![0x1000]);
+    }
+
+    #[test]
+    fn collect_meeting_starts_reuses_capacity_across_calls() {
+        let map = map_with(&[obj(0x1000, 0x1000)]);
+        let mut scratch = Vec::new();
+        collect_meeting_starts(&map, 0x0, 0x2000, None, &mut scratch);
+        let capacity = scratch.capacity();
+        assert!(capacity > 0);
+        collect_meeting_starts(&map, 0x5000, 0x6000, None, &mut scratch);
+        assert!(scratch.is_empty());
+        collect_meeting_starts(&map, 0x0, 0x2000, None, &mut scratch);
+        assert_eq!(scratch, vec![0x1000]);
+        assert_eq!(scratch.capacity(), capacity);
+    }
 }
